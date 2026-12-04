@@ -4,6 +4,8 @@ This file holds authored release notes for `ShinBucketDeployment` changes that b
 
 ## Unreleased
 
+## 0.16.0
+
 ### Provider signs its own S3 and CloudFront requests
 
 The provider no longer uses the AWS SDK for Rust. It signs S3 and CloudFront requests with SigV4 and sends them over `hyper` and `rustls`, and the prebuilt archives are compiled for the CPU baselines of Lambda's hosts: Neoverse-N1 for arm64 and x86-64-v2 for x86_64. The compressed arm64 archive shrinks from 5.0 MiB to 2.8 MiB, and the x86_64 archive from 6.1 MiB to 3.1 MiB. Provider archive bytes change, so stack-shared handlers and custom resources advance through the existing ownership-safe replacement path, while deployment-scoped handlers update code in place. The custom-resource wire contract is unchanged.
