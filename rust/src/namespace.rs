@@ -9,7 +9,6 @@
 //! namespace (see `s3::destination::guarded_delete_namespace`).
 
 use anyhow::{Context, Result};
-use aws_sdk_s3::error::ProvideErrorMetadata;
 use tracing::warn;
 
 use crate::state::AppState;
@@ -158,24 +157,11 @@ pub(crate) async fn read_bucket_owner_tags(
     state: &AppState,
     bucket: &str,
 ) -> Result<BucketOwnerTags> {
-    match state
-        .destination_s3
-        .get_bucket_tagging()
-        .bucket(bucket)
-        .send()
-        .await
-    {
-        Ok(response) => Ok(BucketOwnerTags {
-            keys: response
-                .tag_set()
-                .iter()
-                .map(|tag| tag.key().to_owned())
-                .collect(),
-        }),
+    match state.destination_s3.get_bucket_tagging(bucket).await {
+        Ok(keys) => Ok(BucketOwnerTags { keys }),
         Err(err)
             if err
-                .as_service_error()
-                .and_then(|service_err| service_err.code())
+                .service_code()
                 .is_some_and(|code| matches!(code, "NoSuchTagSet" | "NoSuchBucket")) =>
         {
             Ok(BucketOwnerTags { keys: Vec::new() })

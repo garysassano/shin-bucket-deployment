@@ -1,3 +1,4 @@
+mod aws;
 mod cloudformation;
 mod cloudfront;
 mod deadline;
@@ -14,23 +15,14 @@ mod util;
 mod wire_contract;
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use aws_config::BehaviorVersion;
-use aws_sdk_cloudfront::Client as CloudFrontClient;
-use aws_sdk_s3::Client as S3Client;
-use aws_sdk_s3::config::StalledStreamProtectionConfig;
 use lambda_runtime::{Error, service_fn};
-use reqwest::Client as HttpClient;
-use reqwest::redirect::Policy as RedirectPolicy;
 use tracing_subscriber::EnvFilter;
 
+use crate::aws::{AwsConfig, CloudFrontClient, HttpClient, S3Client};
 use crate::cloudformation::handle_event;
 use crate::state::{AppState, detailed_failure_diagnostics_from_env};
 
-// Bound the CloudFormation response PUT independently of Lambda timeout.
-const RESPONSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const RESPONSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CALLBACK_SENSITIVE_LOG_TARGETS: &[&str] = &[
     "aws_config",
     "aws_credential_types",
@@ -51,31 +43,47 @@ const CALLBACK_SENSITIVE_LOG_TARGETS: &[&str] = &[
     "tower_http",
 ];
 
-#[tokio::main]
-async fn main() -> Result<(), Error> {
+fn main() -> Result<(), Error> {
+    let runtime = build_tokio_runtime()?;
+    runtime.block_on(async_main())
+}
+
+/// Uses a single-threaded Tokio runtime on fractional-vCPU Lambda tiers (<= 1024 MiB)
+/// to avoid cross-thread scheduling and mutex bounce, and a multi-threaded runtime on
+/// larger tiers where multiple vCPUs overlap TLS, inflate, and S3 I/O.
+fn build_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let memory_mb = std::env::var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(2048);
+    if memory_mb <= 1024 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    }
+}
+
+async fn async_main() -> Result<(), Error> {
     tracing_subscriber::fmt()
         .with_env_filter(callback_safe_log_filter()?)
         .without_time()
         .with_ansi(false)
         .init();
 
-    let config = aws_config::defaults(BehaviorVersion::latest()).load().await;
-    let source_s3 = S3Client::new(&config);
-    let destination_s3 = S3Client::from_conf(
-        aws_sdk_s3::config::Builder::from(&config)
-            .stalled_stream_protection(
-                StalledStreamProtectionConfig::enabled()
-                    .upload_enabled(false)
-                    .download_enabled(true)
-                    .build(),
-            )
-            .build(),
-    );
+    let config = Arc::new(AwsConfig::from_env()?);
+    let http = HttpClient::new_live()?;
+    let s3 = S3Client::new(Arc::clone(&config), http.clone());
+    let cloudfront = CloudFrontClient::new(&config, http.clone());
+
     let state = Arc::new(AppState {
-        source_s3,
-        destination_s3,
-        cloudfront: CloudFrontClient::new(&config),
-        http: build_response_client()?,
+        source_s3: s3.clone(),
+        destination_s3: s3,
+        cloudfront,
+        http,
         detailed_failure_diagnostics: detailed_failure_diagnostics_from_env()?,
     });
 
@@ -100,20 +108,6 @@ fn harden_callback_log_targets(
         filter = filter.add_directive(format!("{target}=info").parse()?);
     }
     Ok(filter)
-}
-
-/// Builds the client used only for the CloudFormation response PUT.
-///
-/// The signed S3 target should not redirect; following one could leak the
-/// response body to an unexpected endpoint. Timeouts keep a stalled callback
-/// from holding the Lambda until its execution timeout.
-fn build_response_client() -> Result<HttpClient, Error> {
-    HttpClient::builder()
-        .redirect(RedirectPolicy::none())
-        .connect_timeout(RESPONSE_CONNECT_TIMEOUT)
-        .timeout(RESPONSE_REQUEST_TIMEOUT)
-        .build()
-        .map_err(Error::from)
 }
 
 #[cfg(test)]
@@ -188,7 +182,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry()
             .with(
                 harden_callback_log_targets(EnvFilter::new(
-                    "trace,aws_config=trace,aws_runtime=trace,aws_sdk=trace,aws_smithy=trace,lambda_runtime=trace,reqwest=trace",
+                    "trace,aws_config=trace,aws_runtime=trace,aws_sdk=trace,aws_smithy=trace,lambda_runtime=trace,reqwest=trace,hyper=trace,hyper_util=trace",
                 ))
                 .expect("callback-sensitive directives must parse"),
             )
@@ -201,11 +195,8 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, || {
             tracing::trace!(target: "lambda_runtime::runtime", response_url = SECRET, "raw event");
-            tracing::trace!(target: "reqwest::connect", url = SECRET, "HTTP request");
-            tracing::trace!(target: "aws_config::meta::region", response_url = SECRET, "AWS config");
-            tracing::trace!(target: "aws_runtime::auth", response_url = SECRET, "AWS runtime");
-            tracing::trace!(target: "aws_sdk_s3::client", response_url = SECRET, "AWS SDK request");
-            tracing::trace!(target: "aws_smithy_runtime::client", response_url = SECRET, "Smithy request");
+            tracing::trace!(target: "hyper::client", url = SECRET, "HTTP request");
+            tracing::trace!(target: "hyper_util::client", response_url = SECRET, "HTTP pool");
             tracing::trace!(target: "shin_bucket_deployment_handler", "provider trace retained");
         });
 
@@ -214,10 +205,7 @@ mod tests {
         assert!(!output.contains(SECRET));
         assert!(!output.contains("raw event"));
         assert!(!output.contains("HTTP request"));
-        assert!(!output.contains("AWS config"));
-        assert!(!output.contains("AWS runtime"));
-        assert!(!output.contains("AWS SDK request"));
-        assert!(!output.contains("Smithy request"));
+        assert!(!output.contains("HTTP pool"));
         assert!(output.contains("provider trace retained"));
     }
 

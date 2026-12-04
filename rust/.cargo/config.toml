@@ -1,0 +1,9 @@
+# AWS Lambda arm64 runs on Graviton2 (Neoverse-N1) or newer, unlocking LSE
+# single-instruction atomics and hardware CRC32/SHA2/AES instructions.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=neoverse-n1"]
+
+# AWS Lambda x86_64 runs on Haswell+/EPYC hosts well above x86-64-v2, unlocking
+# SSE4.2/POPCNT/hardware CRC32.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v2"]

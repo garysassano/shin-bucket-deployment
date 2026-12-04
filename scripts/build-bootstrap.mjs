@@ -139,7 +139,7 @@ function buildArch(
       "--lambda-dir",
       join(sourceRoot, "rust", "target", "lambda-packages", arch),
     ],
-    sourceRoot,
+    join(sourceRoot, "rust"),
   );
 
   const builtArchive = join(

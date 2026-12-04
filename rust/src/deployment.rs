@@ -184,4 +184,5 @@ pub(crate) type DeploymentManifest = BTreeMap<String, PlannedObject>;
 
 pub(crate) struct SourceArchive {
     pub(crate) source: Arc<crate::s3::archive::SourceClient>,
+    pub(crate) tail: Option<crate::s3::archive::SourceTail>,
 }

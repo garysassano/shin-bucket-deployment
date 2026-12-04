@@ -2,18 +2,17 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, anyhow};
-use aws_sdk_s3::Client as S3Client;
-use aws_sdk_s3::config::retry::RetryConfig;
-use aws_sdk_s3::types::MetadataDirective;
-use sha2::{Digest, Sha256};
+use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 use tokio::time::Instant;
 
+use crate::aws::S3Client;
+use crate::aws::s3::CopyObjectInput;
 use crate::deployment::{DeploymentRequest, PutObjectRetryOptions};
 use crate::diagnostics::DeploymentStats;
 use crate::state::AppState;
-use crate::util::{MAX_DIAGNOSTIC_VALUE_BYTES, finalize_digest, sanitize_diagnostic};
+use crate::util::{MAX_DIAGNOSTIC_VALUE_BYTES, lower_hex, sanitize_diagnostic};
 
-use super::super::content_type::apply_copy_content_type;
+use super::super::content_type::resolved_content_type;
 use super::super::destination::DestinationWritePrecondition;
 use super::super::planner::CopyPlan;
 use super::super::retry::RetryCoordinator;
@@ -148,6 +147,13 @@ pub(super) async fn copy_source_object(
         "copying source object"
     );
 
+    let copy_source_if_match = quoted_etag(&plan.expected_etag);
+    let (if_match, if_none_match) = match plan.destination_precondition.as_ref() {
+        Some(DestinationWritePrecondition::IfMatch(etag)) => (Some(etag.as_str()), None),
+        Some(DestinationWritePrecondition::IfNoneMatch) => (None, Some("*")),
+        None => (None, None),
+    };
+
     let max_attempts = context.retry.max_attempts.max(1);
     for attempt in 1..=max_attempts {
         if !context
@@ -160,27 +166,24 @@ pub(super) async fn copy_source_object(
                 sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES)
             ));
         }
-        let request = context
-            .destination_s3
-            .copy_object()
-            .bucket(context.destination_bucket)
-            .key(&plan.destination_key)
-            .copy_source(&copy_source)
-            .copy_source_if_match(quoted_etag(&plan.expected_etag))
-            .metadata(COPY_RECONCILIATION_METADATA_KEY, &reconciliation_identity)
-            .metadata_directive(MetadataDirective::Replace);
-        let request = apply_copy_precondition(request, plan.destination_precondition.as_ref());
         context
             .diagnostics
             .wire_attempts
             .fetch_add(1, Ordering::Relaxed);
 
-        match apply_copy_content_type(request, &plan.destination_key)
-            .customize()
-            .config_override(
-                aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()),
-            )
-            .send()
+        match context
+            .destination_s3
+            .copy_object(CopyObjectInput {
+                bucket: context.destination_bucket,
+                key: &plan.destination_key,
+                copy_source: &copy_source,
+                copy_source_if_match: &copy_source_if_match,
+                content_type: resolved_content_type(&plan.destination_key),
+                metadata_key: COPY_RECONCILIATION_METADATA_KEY,
+                metadata_value: &reconciliation_identity,
+                if_match,
+                if_none_match,
+            })
             .await
         {
             Ok(_) => return Ok(CopyOutcome::Copied),
@@ -262,19 +265,8 @@ pub(super) fn quoted_etag(etag: &str) -> String {
     format!("\"{etag}\"")
 }
 
-fn apply_copy_precondition(
-    request: aws_sdk_s3::operation::copy_object::builders::CopyObjectFluentBuilder,
-    precondition: Option<&DestinationWritePrecondition>,
-) -> aws_sdk_s3::operation::copy_object::builders::CopyObjectFluentBuilder {
-    match precondition {
-        Some(DestinationWritePrecondition::IfMatch(etag)) => request.if_match(etag.as_str()),
-        Some(DestinationWritePrecondition::IfNoneMatch) => request.if_none_match("*"),
-        None => request,
-    }
-}
-
 pub(super) fn copy_reconciliation_identity(destination_bucket: &str, plan: &CopyPlan) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = DigestContext::new(&SHA256);
     for component in [
         COPY_RECONCILIATION_TOKEN_VERSION,
         destination_bucket,
@@ -284,14 +276,14 @@ pub(super) fn copy_reconciliation_identity(destination_bucket: &str, plan: &Copy
         &plan.expected_etag,
     ] {
         hasher.update(
-            u64::try_from(component.len())
+            &u64::try_from(component.len())
                 .unwrap_or(u64::MAX)
                 .to_be_bytes(),
         );
         hasher.update(component.as_bytes());
     }
-    hasher.update(plan.size.to_be_bytes());
-    finalize_digest(hasher)
+    hasher.update(&plan.size.to_be_bytes());
+    lower_hex(hasher.finish().as_ref())
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -310,21 +302,15 @@ async fn destination_matches_copy_identity(
     expected_identity: &str,
     retries: HeadRetries,
 ) -> Option<bool> {
-    let request = destination_s3
-        .head_object()
-        .bucket(destination_bucket)
-        .key(&plan.destination_key)
-        .customize();
-    let request = match retries {
-        // The ambiguous-result path is already inside a retry loop that owns the write
-        // budget, so its reconciliation HEAD must not retry on its own.
-        HeadRetries::Disabled => request.config_override(
-            aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()),
-        ),
-        HeadRetries::Enabled => request,
-    };
-    let head = match request.send().await {
-        Ok(head) => head,
+    let head = match destination_s3
+        .head_object(
+            destination_bucket,
+            &plan.destination_key,
+            retries == HeadRetries::Enabled,
+        )
+        .await
+    {
+        Ok(output) => output,
         Err(error) => {
             let diagnostic = sanitize_diagnostic(&error.to_string(), MAX_DIAGNOSTIC_VALUE_BYTES);
             tracing::debug!(
@@ -335,13 +321,10 @@ async fn destination_matches_copy_identity(
             return None;
         }
     };
-    let size_matches = head
-        .content_length()
-        .and_then(|size| u64::try_from(size).ok())
-        == Some(plan.size);
+    let size_matches = head.content_length == Some(plan.size);
     let identity_matches = head
-        .metadata()
-        .and_then(|metadata| metadata.get(COPY_RECONCILIATION_METADATA_KEY))
+        .metadata
+        .get(COPY_RECONCILIATION_METADATA_KEY)
         .is_some_and(|identity| identity == expected_identity);
     Some(size_matches && identity_matches)
 }

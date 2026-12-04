@@ -5,13 +5,14 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use aws_lambda_events::event::cloudformation::CloudFormationCustomResourceRequest;
+use aws_lc_rs::digest::{Context as DigestContext, SHA256};
 use lambda_runtime::Error;
 use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sha2::Sha256;
 use tokio::time::timeout_at;
 use tracing::error;
+use url::Url;
 
 use crate::cloudfront::{create_invalidation, validate_invalidation_paths, wait_for_invalidation};
 use crate::deadline::InvocationDeadlines;
@@ -27,7 +28,9 @@ use crate::s3::{
     guarded_delete_namespace,
 };
 use crate::state::AppState;
-use crate::util::{MAX_DIAGNOSTIC_VALUE_BYTES, duration_ms, finalize_digest, sanitize_diagnostic};
+use crate::util::{
+    MAX_DIAGNOSTIC_VALUE_BYTES, duration_ms, finalize_digest, lower_hex, sanitize_diagnostic,
+};
 
 mod callback;
 
@@ -282,7 +285,7 @@ async fn report_envelope_failure(
 #[allow(clippy::too_many_arguments)]
 async fn send_failure_response(
     state: &AppState,
-    response_url: &reqwest::Url,
+    response_url: &Url,
     stack_id: &str,
     request_id: &str,
     logical_resource_id: &str,
@@ -844,13 +847,16 @@ fn cloudfront_caller_reference(
 }
 
 fn destination_physical_resource_id(request: &crate::deployment::DeploymentRequest) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = DigestContext::new(&SHA256);
     hash_identity_field(&mut hasher, "shin-bucket-deployment-physical-resource-v1");
     hash_identity_field(&mut hasher, &request.destination_owner_id);
     hash_identity_field(&mut hasher, &request.dest_bucket_name);
     hash_identity_field(&mut hasher, &request.dest_bucket_prefix);
 
-    format!("aws.cdk.shinbucketdeployment.{}", finalize_digest(hasher))
+    format!(
+        "aws.cdk.shinbucketdeployment.{}",
+        lower_hex(hasher.finish().as_ref())
+    )
 }
 
 fn response_physical_resource_id(
@@ -871,8 +877,8 @@ fn response_physical_resource_id(
     }
 }
 
-fn hash_identity_field(hasher: &mut Sha256, value: &str) {
-    hasher.update((value.len() as u64).to_be_bytes());
+fn hash_identity_field(hasher: &mut DigestContext, value: &str) {
+    hasher.update(&(value.len() as u64).to_be_bytes());
     hasher.update(value.as_bytes());
 }
 
@@ -911,9 +917,10 @@ mod tests {
     use aws_lambda_events::event::cloudformation::CloudFormationCustomResourceRequest;
     use serde_json::{Value, json};
 
+    use crate::aws::{HttpBody, ReplayEvent, StaticReplayClient};
     use crate::deadline::InvocationDeadlines;
     use crate::request::parse_request_with_memory;
-    use crate::state::AppState;
+    use crate::state::test_app_state_with_replay;
 
     use super::{
         EnvelopeResponseTarget, RESOURCE_TYPE, RequestExecution, RequestIdentity, RequestType,
@@ -1708,38 +1715,7 @@ mod tests {
 
     #[tokio::test]
     async fn unusable_response_url_still_reports_the_original_envelope_failure() {
-        let s3 = aws_sdk_s3::Client::from_conf(
-            aws_sdk_s3::Config::builder()
-                .behavior_version_latest()
-                .region(aws_sdk_s3::config::Region::new("us-east-1"))
-                .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                    "test-access-key",
-                    "test-secret-key",
-                    None,
-                    None,
-                    "shin-bucket-deployment-test",
-                ))
-                .build(),
-        );
-        let state = AppState {
-            source_s3: s3.clone(),
-            destination_s3: s3,
-            cloudfront: aws_sdk_cloudfront::Client::from_conf(
-                aws_sdk_cloudfront::Config::builder()
-                    .behavior_version_latest()
-                    .region(aws_sdk_cloudfront::config::Region::new("us-east-1"))
-                    .credentials_provider(aws_sdk_cloudfront::config::Credentials::new(
-                        "test-access-key",
-                        "test-secret-key",
-                        None,
-                        None,
-                        "shin-bucket-deployment-test",
-                    ))
-                    .build(),
-            ),
-            http: reqwest::Client::new(),
-            detailed_failure_diagnostics: false,
-        };
+        let state = test_app_state_with_replay(StaticReplayClient::new(Vec::new()));
         let target = EnvelopeResponseTarget {
             // Not a usable callback URL, so `validate_response_url` fails before any
             // request is sent and the AWS clients above are never exercised.
@@ -1776,12 +1752,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn distribution_invalidation_waits_overlap_after_both_creates() {
         // P-3: the previous- and current-distribution invalidations are both created
-        // before either completion wait starts, so the two 20-second poll cadences
-        // overlap. Serialized waits would take two poll intervals each (80s total);
-        // concurrent waits finish both in two intervals (40s total). The paused
-        // clock makes the elapsed time deterministic.
-        use aws_sdk_s3::primitives::SdkBody;
-        use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+        // before either completion wait starts, so the two poll cadences overlap.
         use http::{Request, Response};
 
         let invalidation_xml = |status: &str| {
@@ -1795,12 +1766,12 @@ mod tests {
             ReplayEvent::new(
                 Request::builder()
                     .uri("https://cloudfront.test/")
-                    .body(SdkBody::empty())
+                    .body(HttpBody::empty())
                     .unwrap(),
                 Response::builder()
                     .status(200)
                     .header("content-type", "application/xml")
-                    .body(SdkBody::from(body))
+                    .body(HttpBody::from(body))
                     .unwrap(),
             )
         };
@@ -1812,40 +1783,7 @@ mod tests {
             event(invalidation_xml("Completed")),  // poll 2, previous
             event(invalidation_xml("Completed")),  // poll 2, current
         ]);
-        let cloudfront = aws_sdk_cloudfront::Client::from_conf(
-            aws_sdk_cloudfront::Config::builder()
-                .behavior_version_latest()
-                .region(aws_sdk_cloudfront::config::Region::new("us-east-1"))
-                .credentials_provider(aws_sdk_cloudfront::config::Credentials::new(
-                    "test-access-key",
-                    "test-secret-key",
-                    None,
-                    None,
-                    "shin-bucket-deployment-test",
-                ))
-                .http_client(replay.clone())
-                .build(),
-        );
-        let s3 = aws_sdk_s3::Client::from_conf(
-            aws_sdk_s3::Config::builder()
-                .behavior_version_latest()
-                .region(aws_sdk_s3::config::Region::new("us-east-1"))
-                .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                    "test-access-key",
-                    "test-secret-key",
-                    None,
-                    None,
-                    "shin-bucket-deployment-test",
-                ))
-                .build(),
-        );
-        let state = AppState {
-            source_s3: s3.clone(),
-            destination_s3: s3,
-            cloudfront,
-            http: reqwest::Client::new(),
-            detailed_failure_diagnostics: false,
-        };
+        let state = test_app_state_with_replay(replay.clone());
 
         let request = deployment_request_with_paths(vec!["/*".to_string()]);
         let request = crate::deployment::DeploymentRequest {

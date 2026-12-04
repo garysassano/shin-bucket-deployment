@@ -1,7 +1,7 @@
 import { type Hash, createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { AssetHashType, IgnoreMode, IgnoreStrategy, Token } from "aws-cdk-lib";
 import type { IBucket } from "aws-cdk-lib/aws-s3";
 import { Asset, type AssetOptions } from "aws-cdk-lib/aws-s3-assets";
@@ -15,6 +15,7 @@ import {
 import { DISABLE_ASSET_STAGING_CONTEXT } from "aws-cdk-lib/cx-api";
 import type { Construct } from "constructs";
 import { ValidationError } from "./errors";
+import { ZipArchiveWriter, shouldAttemptDeflate, updateCrc32 } from "./zip-writer";
 
 const CATALOG_PATH = ".shin/catalog.v1.json";
 const RESERVED_CATALOG_PATHS = new Set([CATALOG_PATH, ".shin/catalog.v2.json"]);
@@ -23,29 +24,18 @@ const CATALOG_MAX_BYTES = 64 * 1024 * 1024;
 const FILE_READ_BYTES = 64 * 1024;
 const TEMP_DIRECTORY_PREFIX = "shin-bucket-deployment-catalog-";
 const ASSET_HASH_SALT_CONTEXT_KEY = "@aws-cdk/core:assetHashSalt";
-const LINK_COPY_FALLBACK_ERRORS = new Set([
-  "EACCES",
-  "EMLINK",
-  "ENOSYS",
-  "ENOTSUP",
-  "EOPNOTSUPP",
-  "EPERM",
-  "EXDEV",
-]);
 
-// Each bind rematerializes its cataloged directory. A deterministic staging
+// Each bind rematerializes its cataloged archive. A deterministic staging
 // path and asset hash let CDK reuse subsequent AssetStaging work. Process-scoped
 // paths prevent concurrent synthesizers from wiping one another's directories.
 const nextCatalogedAssetIds = new WeakMap<Construct, number>();
 
 interface CatalogedSourceFileSystem {
-  readonly linkSync: typeof fs.linkSync;
   readonly readSync: typeof fs.readSync;
   readonly rmSync: typeof fs.rmSync;
 }
 
 let catalogedSourceFileSystem: CatalogedSourceFileSystem = {
-  linkSync: fs.linkSync,
   readSync: fs.readSync,
   rmSync: fs.rmSync,
 };
@@ -198,17 +188,17 @@ export class Source {
         // Remove the staging directory before rewalking and hashing the source,
         // so removed or renamed files cannot survive the new materialization.
         catalogedSourceFileSystem.rmSync(stagingDirectory, { recursive: true, force: true });
-        let materialized: MaterializedDirectory;
+        let materialized: MaterializedArchive;
         let asset: Asset;
         try {
-          materialized = materializeCatalogedDirectory(
+          materialized = materializeCatalogedArchive(
             sourcePath,
             stagingDirectory,
             options,
             scope.node.tryGetContext(ASSET_HASH_SALT_CONTEXT_KEY),
           );
           asset = new Asset(scope, `CatalogedAsset${nextCatalogedAssetId(scope)}`, {
-            path: materialized.directory,
+            path: materialized.archivePath,
             assetHash: options?.assetHash ?? materialized.assetIdentity,
             assetHashType: AssetHashType.CUSTOM,
             readers: options?.readers,
@@ -364,13 +354,11 @@ interface StableFileMetadata {
 
 interface FileSnapshot {
   readonly sourcePath: string;
-  readonly materializedPath: string;
   readonly source: StableFileMetadata;
-  readonly materialized: StableFileMetadata;
 }
 
-interface MaterializedDirectory {
-  readonly directory: string;
+interface MaterializedArchive {
+  readonly archivePath: string;
   readonly catalogSha256: string;
   readonly assetIdentity?: string;
   readonly snapshots: FileSnapshot[];
@@ -418,16 +406,14 @@ function validateCatalogedDirectoryHashOptions(scope: Construct, options?: Catal
   }
 }
 
-function materializeCatalogedDirectory(
+function materializeCatalogedArchive(
   sourcePath: string,
   tempDir: string,
   options?: CatalogedOptions,
   assetHashSalt?: unknown,
-): MaterializedDirectory {
-  const directory = join(tempDir, "asset");
-  // Recreate both the staging parent and asset directory with private permissions.
+): MaterializedArchive {
   fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(directory, { mode: 0o700 });
+  const archivePath = join(tempDir, "asset.zip");
   const files = collectAssetFiles(sourcePath, options);
   const readBuffer = Buffer.allocUnsafe(FILE_READ_BYTES);
   const catalogEntries: CatalogEntry[] = [];
@@ -437,48 +423,56 @@ function materializeCatalogedDirectory(
       ? createCatalogedAssetIdentity(options, assetHashSalt)
       : undefined;
 
-  for (const file of files) {
-    const destinationPath = join(directory, ...file.catalogPath.split("/"));
-    fs.mkdirSync(dirname(destinationPath), { recursive: true, mode: 0o700 });
-    const sourceBefore = requireRegularFile(file.absolutePath, "source");
-    materializeFile(file.absolutePath, destinationPath);
-    const materializedBefore = requireRegularFile(destinationPath, "materialized");
-    const { bytes, md5, sha256 } = hashFile(
-      destinationPath,
-      readBuffer,
-      assetIdentity !== undefined,
-    );
-    const sourceAfter = requireRegularFile(file.absolutePath, "source");
-    const materializedAfter = requireRegularFile(destinationPath, "materialized");
+  const writer = new ZipArchiveWriter(archivePath);
+  let catalogSha256: string;
+  try {
+    for (const file of files) {
+      const sourceBefore = requireRegularFile(file.absolutePath, "source");
+      if (sourceBefore.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new Error(
+          `Cataloged Source.asset file is too large to represent safely: ${file.absolutePath}`,
+        );
+      }
 
-    requireUnchanged(file.absolutePath, sourceBefore, sourceAfter);
-    requireUnchanged(destinationPath, materializedBefore, materializedAfter);
-    if (bytes !== materializedAfter.size) {
-      throw new Error(
-        `Cataloged Source.asset file size changed while hashing: ${file.absolutePath}`,
+      const { bytes, md5, sha256 } = writeSourceFileEntry(
+        writer,
+        file.absolutePath,
+        file.catalogPath,
+        sourceBefore,
+        readBuffer,
+        assetIdentity !== undefined,
       );
-    }
-    if (bytes > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new Error(
-        `Cataloged Source.asset file is too large to represent safely: ${file.absolutePath}`,
-      );
+
+      const sourceAfter = requireRegularFile(file.absolutePath, "source");
+      requireUnchanged(file.absolutePath, sourceBefore, sourceAfter);
+      if (bytes !== sourceAfter.size) {
+        throw new Error(
+          `Cataloged Source.asset file size changed while hashing: ${file.absolutePath}`,
+        );
+      }
+
+      if (assetIdentity !== undefined && sha256 !== undefined) {
+        updateCatalogedAssetIdentityFile(assetIdentity, file.catalogPath, bytes, sha256);
+      }
+      catalogEntries.push({ path: file.catalogPath, size: Number(bytes), md5 });
+      snapshots.push({
+        sourcePath: file.absolutePath,
+        source: sourceAfter,
+      });
     }
 
-    if (assetIdentity !== undefined && sha256 !== undefined) {
-      updateCatalogedAssetIdentityFile(assetIdentity, file.catalogPath, bytes, sha256);
-    }
-    catalogEntries.push({ path: file.catalogPath, size: Number(bytes), md5 });
-    snapshots.push({
-      sourcePath: file.absolutePath,
-      materializedPath: destinationPath,
-      source: sourceAfter,
-      materialized: materializedAfter,
-    });
+    // Write `.shin/catalog.v1.json` as the VERY LAST entry right before the Central
+    // Directory so Lambda's single 512 KiB suffix-range GET captures EOCD, Central
+    // Directory, and the authenticated catalog in one round trip.
+    catalogSha256 = writeCatalogEntry(writer, catalogEntries, assetIdentity);
+    writer.finish();
+  } catch (error) {
+    writer.close();
+    throw error;
   }
 
-  const catalogSha256 = writeCatalog(directory, catalogEntries, assetIdentity);
   return {
-    directory,
+    archivePath,
     catalogSha256,
     assetIdentity: assetIdentity?.digest("hex"),
     snapshots,
@@ -552,62 +546,94 @@ function normalizeCatalogPath(path: string): string {
   return parts.join("/");
 }
 
-function materializeFile(sourcePath: string, destinationPath: string): void {
-  try {
-    catalogedSourceFileSystem.linkSync(sourcePath, destinationPath);
-  } catch (error) {
-    if (!isLinkFallbackError(error)) {
-      throw error;
-    }
-    fs.copyFileSync(sourcePath, destinationPath, fs.constants.COPYFILE_EXCL);
-  }
-}
-
-function isLinkFallbackError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    typeof error.code === "string" &&
-    LINK_COPY_FALLBACK_ERRORS.has(error.code)
-  );
-}
-
-function hashFile(
-  path: string,
-  buffer: Buffer,
+function writeSourceFileEntry(
+  writer: ZipArchiveWriter,
+  absolutePath: string,
+  catalogPath: string,
+  expected: StableFileMetadata,
+  readBuffer: Buffer,
   includeSha256: boolean,
 ): { bytes: bigint; md5: string; sha256?: Buffer } {
   const md5 = createHash("md5");
   const sha256 = includeSha256 ? createHash("sha256") : undefined;
-  const fd = fs.openSync(path, fs.constants.O_RDONLY);
+  const attemptDeflate = shouldAttemptDeflate(catalogPath, expected.size);
+  const fd = fs.openSync(absolutePath, fs.constants.O_RDONLY);
   let bytes = 0n;
+  let crc32 = 0;
+
   try {
-    for (;;) {
-      const read = catalogedSourceFileSystem.readSync(fd, buffer, 0, buffer.length, null);
-      if (read === 0) {
-        break;
-      }
-      const bytesRead = buffer.subarray(0, read);
-      md5.update(bytesRead);
-      sha256?.update(bytesRead);
-      bytes += BigInt(read);
+    const fdStatBefore = fs.fstatSync(fd, { bigint: true });
+    if (!fdStatBefore.isFile()) {
+      throw new Error(`Cataloged Source.asset source is not a regular file: ${absolutePath}`);
     }
+    requireUnchanged(absolutePath, expected, stableMetadata(fdStatBefore));
+
+    if (attemptDeflate) {
+      const expectedLen = Number(expected.size);
+      const rawBuffer = Buffer.allocUnsafe(expectedLen);
+      let cursor = 0;
+      for (;;) {
+        const read = catalogedSourceFileSystem.readSync(fd, readBuffer, 0, readBuffer.length, null);
+        if (read === 0) {
+          break;
+        }
+        if (cursor + read > expectedLen) {
+          throw new Error(
+            `Cataloged Source.asset file size changed while hashing: ${absolutePath}`,
+          );
+        }
+        const bytesRead = readBuffer.subarray(0, read);
+        bytesRead.copy(rawBuffer, cursor);
+        cursor += read;
+        crc32 = updateCrc32(bytesRead, crc32);
+        md5.update(bytesRead);
+        sha256?.update(bytesRead);
+        bytes += BigInt(read);
+      }
+      if (bytes !== expected.size) {
+        throw new Error(`Cataloged Source.asset file size changed while hashing: ${absolutePath}`);
+      }
+      writer.writeBufferedEntry(catalogPath, rawBuffer, crc32, true);
+    } else {
+      const stream = writer.beginStoredStreamEntry(catalogPath, expected.size);
+      for (;;) {
+        const read = catalogedSourceFileSystem.readSync(fd, readBuffer, 0, readBuffer.length, null);
+        if (read === 0) {
+          break;
+        }
+        const bytesRead = readBuffer.subarray(0, read);
+        bytes += BigInt(read);
+        if (bytes > expected.size) {
+          throw new Error(
+            `Cataloged Source.asset file size changed while hashing: ${absolutePath}`,
+          );
+        }
+        crc32 = updateCrc32(bytesRead, crc32);
+        md5.update(bytesRead);
+        sha256?.update(bytesRead);
+        stream.writeChunk(bytesRead);
+      }
+      if (bytes !== expected.size) {
+        throw new Error(`Cataloged Source.asset file size changed while hashing: ${absolutePath}`);
+      }
+      stream.finish(crc32, bytes);
+    }
+
+    const fdStatAfter = fs.fstatSync(fd, { bigint: true });
+    requireUnchanged(absolutePath, expected, stableMetadata(fdStatAfter));
   } finally {
     fs.closeSync(fd);
   }
+
   return { bytes, md5: md5.digest("hex"), sha256: sha256?.digest() };
 }
 
-function writeCatalog(directory: string, entries: CatalogEntry[], assetIdentity?: Hash): string {
-  const catalogDirectory = join(directory, ".shin");
-  fs.mkdirSync(catalogDirectory, { recursive: true, mode: 0o700 });
-  const catalogPath = join(directory, ...CATALOG_PATH.split("/"));
-  const fd = fs.openSync(
-    catalogPath,
-    fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
-    0o600,
-  );
+function writeCatalogEntry(
+  writer: ZipArchiveWriter,
+  entries: CatalogEntry[],
+  assetIdentity?: Hash,
+): string {
+  const parts: Buffer[] = [];
   const sha256 = createHash("sha256");
   let catalogBytes = 0;
   assetIdentity?.update("catalog\0");
@@ -617,34 +643,29 @@ function writeCatalog(directory: string, entries: CatalogEntry[], assetIdentity?
     if (catalogBytes + bytes.length > CATALOG_MAX_BYTES) {
       throw new Error(`Cataloged Source.asset catalog exceeds the ${CATALOG_MAX_BYTES} byte limit`);
     }
-    let offset = 0;
-    while (offset < bytes.length) {
-      offset += fs.writeSync(fd, bytes, offset, bytes.length - offset);
-    }
+    parts.push(bytes);
     sha256.update(bytes);
     assetIdentity?.update(bytes);
     catalogBytes += bytes.length;
   };
 
-  try {
-    append(`{"version":${CATALOG_VERSION},"entries":[`);
-    entries.forEach((entry, index) => {
-      if (index > 0) {
-        append(",");
-      }
-      append(`{"path":${JSON.stringify(entry.path)},"size":${entry.size},"md5":"${entry.md5}"}`);
-    });
-    append("]}");
-  } finally {
-    fs.closeSync(fd);
-  }
+  append(`{"version":${CATALOG_VERSION},"entries":[`);
+  entries.forEach((entry, index) => {
+    if (index > 0) {
+      append(",");
+    }
+    append(`{"path":${JSON.stringify(entry.path)},"size":${entry.size},"md5":"${entry.md5}"}`);
+  });
+  append("]}");
 
+  const payload = Buffer.concat(parts, catalogBytes);
+  writer.writeBufferedEntry(CATALOG_PATH, payload, updateCrc32(payload), true);
   return sha256.digest("hex");
 }
 
 function createCatalogedAssetIdentity(options: CatalogedOptions | undefined, salt: unknown): Hash {
   const identity = createHash("sha256");
-  identity.update("shin-bucket-deployment/cataloged-asset/v1\0");
+  identity.update("shin-bucket-deployment/cataloged-asset/v2\0");
   updateLengthPrefixedIdentityBytes(
     identity,
     Buffer.from(
@@ -721,11 +742,6 @@ function validateSnapshots(snapshots: FileSnapshot[]): void {
       snapshot.sourcePath,
       snapshot.source,
       requireRegularFile(snapshot.sourcePath, "source"),
-    );
-    requireUnchanged(
-      snapshot.materializedPath,
-      snapshot.materialized,
-      requireRegularFile(snapshot.materializedPath, "materialized"),
     );
   }
 }

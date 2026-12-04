@@ -5,14 +5,15 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use aws_sdk_s3::error::ConnectorError;
-use aws_sdk_s3::operation::put_object::PutObjectError;
-use aws_sdk_s3::primitives::{ByteStream, SdkBody};
-use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
 use http::{Request, Response};
 use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
+
+use crate::aws::{
+    AwsConfig, AwsError, DispatchFailureKind, HttpBody, HttpClient, ReplayEvent, S3Client,
+    StaticReplayClient,
+};
 
 use super::super::destination::{
     DestinationObject, DestinationWritePrecondition, destination_write_precondition,
@@ -283,7 +284,7 @@ async fn conditional_put_retries_an_unmatched_409() {
             .collect::<Vec<_>>(),
         vec!["PUT", "HEAD", "PUT"]
     );
-    for request in [requests[0], requests[2]] {
+    for request in [&requests[0], &requests[2]] {
         assert_eq!(request.headers().get("if-none-match"), Some("*"));
         assert_eq!(request.body().bytes(), Some(b"hello".as_slice()));
     }
@@ -1048,35 +1049,21 @@ async fn disabled_put_diagnostics_keep_basic_counters_without_detailed_state() {
 
 #[test]
 fn put_failure_classification_uses_fixed_sdk_and_dispatch_kinds() {
-    for (connector, expected) in [
-        (
-            ConnectorError::timeout(Box::new(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timeout detail",
-            ))),
-            "timeout",
-        ),
-        (
-            ConnectorError::io(Box::new(std::io::Error::other("io detail"))),
-            "io",
-        ),
-        (
-            ConnectorError::user(Box::new(std::io::Error::other("user detail"))),
-            "user",
-        ),
-        (
-            ConnectorError::other(Box::new(std::io::Error::other("other detail")), None),
-            "other",
-        ),
+    for (kind, expected) in [
+        (DispatchFailureKind::Timeout, "timeout"),
+        (DispatchFailureKind::Io, "io"),
+        (DispatchFailureKind::User, "user"),
+        (DispatchFailureKind::Other, "other"),
     ] {
-        let error = aws_sdk_s3::error::SdkError::<PutObjectError>::dispatch_failure(connector);
+        let error = AwsError::DispatchFailure {
+            kind,
+            message: format!("{expected} detail"),
+        };
         assert_eq!(write_error_kind(&error), "DispatchFailure");
         assert_eq!(dispatch_failure_kind(&error), Some(expected));
     }
 
-    let timeout = aws_sdk_s3::error::SdkError::<PutObjectError>::timeout_error(
-        std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout detail"),
-    );
+    let timeout = AwsError::TimeoutError("timeout detail".to_string());
     assert_eq!(write_error_kind(&timeout), "TimeoutError");
     assert_eq!(dispatch_failure_kind(&timeout), None);
 }
@@ -1219,11 +1206,7 @@ async fn marker_comparison_spools_small_entries_and_skips_the_second_pass() {
         },
         None,
     );
-    let second_pass = ByteStream::new(body.into_inner())
-        .collect()
-        .await
-        .expect("reference marker body")
-        .into_bytes();
+    let second_pass = body.collect_bytes().await.expect("reference marker body");
     assert_eq!(second_pass.as_ref(), expected);
     assert_eq!(second_pass.as_ref(), bytes.as_ref());
 }
@@ -1334,10 +1317,9 @@ async fn marker_comparison_falls_back_to_streaming_when_the_output_exceeds_the_c
 
     // The streaming body still produces the exact replaced output.
     let uploaded = payload_body(&payload)
-        .collect()
+        .collect_bytes()
         .await
-        .expect("streaming marker body")
-        .into_bytes();
+        .expect("streaming marker body");
     assert_eq!(uploaded.as_ref(), expected);
 }
 
@@ -1376,7 +1358,7 @@ async fn transfer_sub_timings_cover_prepare_put_and_source_fetch_waits() {
         .await
         .expect("source metadata read succeeds")
         .source;
-    let archives = vec![SourceArchive { source }];
+    let archives = vec![SourceArchive { source, tail: None }];
     let mut request = DeploymentRequest::for_test();
     request.extract = true;
     request.source_markers[0] =
@@ -1458,7 +1440,7 @@ async fn transfer_prepare_records_the_skipped_entry_comparison_pass() {
         .await
         .expect("source metadata read succeeds")
         .source;
-    let archives = vec![SourceArchive { source }];
+    let archives = vec![SourceArchive { source, tail: None }];
     let mut request = DeploymentRequest::for_test();
     request.extract = true;
     // No markers: the marker-free comparison pass runs because the
@@ -1601,10 +1583,9 @@ async fn transfer_put_source_wait_records_streaming_upload_body_fetches() {
     assert_eq!(put_source_wait, 0, "nothing has driven the upload body yet");
 
     let uploaded = payload_body(&payload)
-        .collect()
+        .collect_bytes()
         .await
-        .expect("streaming marker body")
-        .into_bytes();
+        .expect("streaming marker body");
 
     let (_, _, _, prepare_source_wait, put_source_wait) =
         stats.transfer_subtimings_micros_for_test();
@@ -2060,23 +2041,11 @@ fn test_copy_plan_with_identity_probe() -> CopyPlan {
     }
 }
 
-fn replay_s3_client(replay: StaticReplayClient) -> aws_sdk_s3::Client {
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version_latest()
-        .region(aws_sdk_s3::config::Region::new("us-east-1"))
-        .credentials_provider(aws_sdk_s3::config::Credentials::new(
-            "test-access-key",
-            "test-secret-key",
-            None,
-            None,
-            "shin-bucket-deployment-test",
-        ))
-        .endpoint_url("https://s3.test")
-        .force_path_style(true)
-        .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(3))
-        .http_client(replay)
-        .build();
-    aws_sdk_s3::Client::from_conf(config)
+fn replay_s3_client(replay: StaticReplayClient) -> S3Client {
+    S3Client::new(
+        Arc::new(AwsConfig::for_test()),
+        HttpClient::from_replay(replay),
+    )
 }
 
 fn error_event(status: u16, code: &str) -> ReplayEvent {
@@ -2084,12 +2053,12 @@ fn error_event(status: u16, code: &str) -> ReplayEvent {
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(status)
             .header("content-type", "application/xml")
-            .body(SdkBody::from(body.into_bytes()))
+            .body(HttpBody::from(body.into_bytes()))
             .unwrap(),
     )
 }
@@ -2102,9 +2071,9 @@ fn head_event(headers: Vec<(&str, &str)>) -> ReplayEvent {
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
-        response.body(SdkBody::empty()).unwrap(),
+        response.body(HttpBody::empty()).unwrap(),
     )
 }
 
@@ -2119,12 +2088,12 @@ fn copy_success_event() -> ReplayEvent {
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(200)
             .header("content-type", "application/xml")
-            .body(SdkBody::from(
+            .body(HttpBody::from(
                 b"<CopyObjectResult><ETag>&quot;copied&quot;</ETag><LastModified>2026-07-12T00:00:00Z</LastModified></CopyObjectResult>"
                     .to_vec(),
             ))
@@ -2136,11 +2105,11 @@ fn put_success_event() -> ReplayEvent {
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(200)
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
     )
 }
@@ -2151,13 +2120,13 @@ fn range_success_event(bytes: Vec<u8>, start: u64, source_len: u64) -> ReplayEve
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(206)
             .header("content-length", len)
             .header("content-range", format!("bytes {start}-{end}/{source_len}"))
-            .body(SdkBody::from(bytes))
+            .body(HttpBody::from(bytes))
             .unwrap(),
     )
 }
@@ -2291,7 +2260,7 @@ fn source_tail_event(zip: &[u8]) -> ReplayEvent {
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(206)
@@ -2301,7 +2270,7 @@ fn source_tail_event(zip: &[u8]) -> ReplayEvent {
                 format!("bytes {start}-{}/{}", zip.len() - 1, zip.len()),
             )
             .header("etag", "\"test-source-etag\"")
-            .body(SdkBody::from(zip[start..].to_vec()))
+            .body(HttpBody::from(zip[start..].to_vec()))
             .unwrap(),
     )
 }

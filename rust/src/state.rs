@@ -1,12 +1,13 @@
 use std::ffi::OsStr;
 use std::io;
+#[cfg(any(test, feature = "bench-internals"))]
+use std::sync::Arc;
 
-use aws_sdk_cloudfront::Client as CloudFrontClient;
-use aws_sdk_s3::Client as S3Client;
-use reqwest::Client as HttpClient;
-
+#[cfg(any(test, feature = "bench-internals"))]
+use crate::aws::AwsConfig;
 #[cfg(test)]
-use aws_smithy_http_client::test_util::StaticReplayClient;
+use crate::aws::StaticReplayClient;
+use crate::aws::{CloudFrontClient, HttpClient, S3Client};
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -32,43 +33,22 @@ fn parse_detailed_failure_diagnostics(value: Option<impl AsRef<OsStr>>) -> io::R
     }
 }
 
-/// `AppState` with deterministic test clients: an S3 client pinned to a replayed
-/// endpoint and a CloudFront client with test credentials.
+/// `AppState` with deterministic test clients backed by a `StaticReplayClient`.
 #[cfg(test)]
 pub(crate) fn test_app_state_with_replay(replay: StaticReplayClient) -> AppState {
-    let s3 = S3Client::from_conf(
-        aws_sdk_s3::Config::builder()
-            .behavior_version_latest()
-            .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .credentials_provider(aws_sdk_s3::config::Credentials::new(
-                "test-access-key",
-                "test-secret-key",
-                None,
-                None,
-                "shin-bucket-deployment-test",
-            ))
-            .endpoint_url("https://s3.test")
-            .force_path_style(true)
-            .http_client(replay)
-            .build(),
-    );
+    test_app_state_with_http(HttpClient::from_replay(replay))
+}
+
+#[cfg(any(test, feature = "bench-internals"))]
+pub(crate) fn test_app_state_with_http(http: HttpClient) -> AppState {
+    let config = Arc::new(AwsConfig::for_test());
+    let s3 = S3Client::new(Arc::clone(&config), http.clone());
+    let cloudfront = CloudFrontClient::new(&config, http.clone());
     AppState {
         source_s3: s3.clone(),
         destination_s3: s3,
-        cloudfront: CloudFrontClient::from_conf(
-            aws_sdk_cloudfront::Config::builder()
-                .behavior_version_latest()
-                .region(aws_sdk_cloudfront::config::Region::new("us-east-1"))
-                .credentials_provider(aws_sdk_cloudfront::config::Credentials::new(
-                    "test-access-key",
-                    "test-secret-key",
-                    None,
-                    None,
-                    "shin-bucket-deployment-test",
-                ))
-                .build(),
-        ),
-        http: HttpClient::new(),
+        cloudfront,
+        http,
         detailed_failure_diagnostics: false,
     }
 }

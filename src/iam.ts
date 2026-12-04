@@ -47,6 +47,7 @@ export function grantDestinationPermissions(
       destinationObjectKeyPattern,
       "s3:GetObject",
       "s3:PutObject",
+      "s3:AbortMultipartUpload",
     ),
   );
   if (permissions.deleteCurrentObjects) {

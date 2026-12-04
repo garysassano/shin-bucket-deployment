@@ -36,6 +36,7 @@ import { isolatedHandlerId, renderHandlerConfigHashInput } from "../../src/provi
 import { stableStringify } from "../../src/stable-json";
 import { WIRE_SCHEMA_ID } from "../../src/wire-schema-identity";
 import { testLocalProviderBuild } from "../support/bundling";
+import { readZipEntryText } from "../support/zip-reader";
 
 interface FileAssetManifestEntry {
   displayName?: string;
@@ -394,19 +395,21 @@ test("Source.asset emits an embedded catalog for directory assets", () => {
       (asset) => asset.displayName === "Deploy/CatalogedAsset1",
     );
 
-    expect(fileAsset?.source?.packaging).toBe("zip");
+    expect(fileAsset?.source?.packaging).toBe("file");
     const sourcePath = fileAsset?.source?.path;
     expect(sourcePath).toBeDefined();
-    const stagedDirectory = join(assembly.directory, sourcePath as string);
-    expect(statSync(stagedDirectory).isDirectory()).toBe(true);
-    const catalog = readFileSync(join(stagedDirectory, ".shin", "catalog.v1.json"), "utf8");
+    const stagedArchive = join(assembly.directory, sourcePath as string);
+    expect(statSync(stagedArchive).isFile()).toBe(true);
+    const catalog = readZipEntryText(stagedArchive, ".shin/catalog.v1.json");
     expect(catalog).toBe(
       '{"version":1,"entries":[{"path":"app.js","size":24,"md5":"acac2891f40463e08c034c81928ec97b"},{"path":"index.html","size":173,"md5":"4cd451e9f36c4d198898712cbeeea359"}]}',
     );
     expect(customResourceProperties(stack).SourceCatalogs).toEqual([
       {
         Version: 1,
-        Sha256: createHash("sha256").update(catalog).digest("hex"),
+        Sha256: createHash("sha256")
+          .update(catalog as string)
+          .digest("hex"),
       },
     ]);
   } finally {
@@ -842,7 +845,7 @@ test("scopes destination object permissions to the destination prefix", () => {
   expect(rendered).not.toContain("s3:PutObjectRetention");
   expect(rendered).not.toContain("s3:PutObjectTagging");
   expect(rendered).not.toContain("s3:PutObjectVersionTagging");
-  expect(rendered).not.toContain("s3:Abort");
+  expect(rendered).toContain("s3:AbortMultipartUpload");
 });
 
 test.each([

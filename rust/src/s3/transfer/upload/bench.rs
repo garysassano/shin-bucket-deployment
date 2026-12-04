@@ -1,6 +1,9 @@
 //! Opt-in access to actual preparation and body code; no provider API is widened.
 
+use http_body_util::BodyExt as _;
+
 use super::*;
+use crate::aws::{AwsConfig, HttpClient, StaticReplayClient};
 use crate::deployment::TrustedEntryIntegrity;
 use crate::s3::archive::bench::resident_store;
 
@@ -57,11 +60,14 @@ impl TransferBench {
     }
 
     pub fn new(
-        client: &S3Client,
         fixture: &TransferFixture,
         cataloged: bool,
         operation: TransferOperation,
     ) -> Result<Self> {
+        let client = S3Client::new(
+            Arc::new(AwsConfig::for_test()),
+            HttpClient::from_replay(StaticReplayClient::new(Vec::new())),
+        );
         let plan = ZipEntryPlan {
             source_index: 0,
             relative_key: "fixture.bin".into(),
@@ -90,7 +96,7 @@ impl TransferBench {
         };
         let markers = fixture.marker.iter().cloned().collect();
         Ok(Self {
-            store: resident_store(client, fixture.archive.clone(), &plan)?,
+            store: resident_store(&client, fixture.archive.clone(), &plan)?,
             plan,
             replacements: compile_marker_replacements(&markers)?,
             destination,
@@ -140,7 +146,10 @@ impl TransferBench {
         )
         .await?;
         outcome.prepare_nanos = started.elapsed().as_nanos() as u64;
-        if compared {
+        let sync_fast_path = !compared
+            && self.replacements.is_none()
+            && self.plan.size <= SMALL_ENTRY_SYNC_DECODE_MAX_BYTES;
+        if compared || sync_fast_path {
             outcome.decoded_bytes += self.plan.size;
         }
         let Some(payload) = payload else {
@@ -154,8 +163,11 @@ impl TransferBench {
         let body_started = std::time::Instant::now();
         let result = async {
             let mut body = payload_body(&payload);
-            while let Some(chunk) = body.next().await {
-                let chunk = chunk?;
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|error| anyhow!("{error}"))?;
+                let Ok(chunk) = frame.into_data() else {
+                    continue;
+                };
                 if let Some(expected) = expected_output {
                     let offset = outcome.emitted_bytes as usize;
                     anyhow::ensure!(

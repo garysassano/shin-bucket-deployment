@@ -157,7 +157,7 @@ pub(super) fn retry_cap_millis(
 /// Returns `base_millis * 2^(attempt - 1)`, clamped to `max_millis` and
 /// saturating throughout. Retry loops number their first retry from one; zero is
 /// treated the same as one so an invalid caller cannot underflow the exponent.
-pub(super) fn capped_exponential_backoff_millis(
+pub(crate) fn capped_exponential_backoff_millis(
     attempt: usize,
     base_millis: u64,
     max_millis: u64,
@@ -170,7 +170,7 @@ pub(super) fn capped_exponential_backoff_millis(
 /// Maps an arbitrary random sample into `0..=cap_millis` for the configured
 /// delay ranges. Supplying the sample keeps this primitive pure and
 /// makes every boundary deterministic in tests.
-pub(super) fn full_jitter_delay(cap_millis: u64, sample: u64) -> Duration {
+pub(crate) fn full_jitter_delay(cap_millis: u64, sample: u64) -> Duration {
     if cap_millis == 0 {
         return Duration::ZERO;
     }
@@ -188,7 +188,7 @@ pub(super) fn retry_wake_before_deadline(
     now.checked_add(delay).filter(|wake| *wake < work_deadline)
 }
 
-pub(super) fn is_retryable_http_status(status: u16) -> bool {
+pub(crate) fn is_retryable_http_status(status: u16) -> bool {
     status == 408 || status == 429 || status >= 500
 }
 

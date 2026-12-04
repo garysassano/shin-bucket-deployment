@@ -2,12 +2,9 @@ use std::io;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use aws_sdk_s3::Client;
-use aws_sdk_s3::config::retry::RetryConfig;
-use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
-use aws_sdk_s3::operation::get_object::GetObjectError;
 use bytes::Bytes;
 
+use crate::aws::{AwsError, S3Client};
 use crate::state::AppState;
 
 use super::retry::{
@@ -19,7 +16,6 @@ pub(super) mod budget;
 pub(crate) mod diagnostics;
 pub(super) mod directory;
 pub(super) mod entry;
-mod range_reader;
 
 #[cfg(feature = "bench-internals")]
 #[allow(dead_code)] // used only by the dev library's transfer benchmark
@@ -39,7 +35,7 @@ const SOURCE_GET_THROTTLE_RETRY_MAX_DELAY_MS: u64 = 2_000;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SourceClient {
-    client: Client,
+    client: S3Client,
     bucket: String,
     key: String,
     len: u64,
@@ -48,12 +44,27 @@ pub(crate) struct SourceClient {
 }
 
 /// The archive's final bytes, read together with its length and `ETag` in one ranged GET.
-/// The end-of-central-directory records live there, so ZIP planning starts from these
-/// bytes instead of fetching them again.
-#[derive(Debug)]
+/// The end-of-central-directory records (and for cataloged archives, the embedded catalog
+/// itself) live there, so ZIP planning and small-archive transfers reuse these bytes
+/// instead of fetching them again.
+#[derive(Clone, Debug)]
 pub(crate) struct SourceTail {
     pub(crate) start: u64,
     pub(crate) bytes: Bytes,
+}
+
+impl SourceTail {
+    /// Returns a zero-copy slice of `start..end_exclusive` when that entire range is
+    /// already resident in this tail.
+    pub(crate) fn slice_range(&self, start: u64, end_exclusive: u64) -> Option<Bytes> {
+        let tail_end = self.start.checked_add(self.bytes.len() as u64)?;
+        if start < self.start || end_exclusive > tail_end || end_exclusive < start {
+            return None;
+        }
+        let rel_start = usize::try_from(start - self.start).ok()?;
+        let rel_end = usize::try_from(end_exclusive - self.start).ok()?;
+        Some(self.bytes.slice(rel_start..rel_end))
+    }
 }
 
 pub(crate) struct PreparedSource {
@@ -137,29 +148,16 @@ pub(crate) async fn prepare_source_zip(
 }
 
 async fn fetch_source_tail_once(
-    client: &Client,
+    client: &S3Client,
     bucket: &str,
     key: &str,
     tail_bytes: usize,
 ) -> std::result::Result<(SourceHead, SourceTail), RangeGetError> {
-    let output = client
-        .get_object()
-        .bucket(bucket)
-        .key(key)
-        .range(format!("bytes=-{}", tail_bytes.max(1)))
-        .customize()
-        .config_override(aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()))
-        .send()
-        .await;
-    let output = match output {
+    let range = format!("bytes=-{}", tail_bytes.max(1));
+    let output = match client.get_object_range(bucket, key, &range, None).await {
         Ok(output) => output,
         // S3 cannot satisfy any byte range of an empty object.
-        Err(error)
-            if error
-                .as_service_error()
-                .and_then(ProvideErrorMetadata::code)
-                == Some("InvalidRange") =>
-        {
+        Err(ref error) if error.service_code() == Some("InvalidRange") => {
             return Err(RangeGetError::permanent(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "source ZIP is too short to contain an end-of-central-directory record",
@@ -171,37 +169,33 @@ async fn fetch_source_tail_once(
     // Every later ranged GET sends this as `If-Match`. Without it a mid-deployment
     // overwrite of the source would surface as confusing CRC failures instead of a clean
     // 412, so refuse to plan against a source we cannot pin.
-    let etag = output.e_tag().map(ToOwned::to_owned).ok_or_else(|| {
+    let etag = output.etag.ok_or_else(|| {
         RangeGetError::permanent(io::Error::new(
             io::ErrorKind::InvalidData,
             "source archive is missing an ETag",
         ))
     })?;
-    let (start, len) = match output.content_range() {
+    let (start, len) = match output.content_range.as_deref() {
         Some(content_range) => {
             parse_suffix_content_range(content_range).map_err(RangeGetError::permanent)?
         }
         // A range covering the whole object may be answered with a plain 200.
         None => {
-            let len = output
-                .content_length()
-                .and_then(|len| u64::try_from(len).ok())
-                .ok_or_else(|| {
-                    RangeGetError::permanent(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "source archive metadata is missing a valid content length",
-                    ))
-                })?;
+            let len = output.content_length.ok_or_else(|| {
+                RangeGetError::permanent(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "source archive metadata is missing a valid content length",
+                ))
+            })?;
             (0, len)
         }
     };
     let bytes = output
         .body
-        .collect()
+        .collect_bytes()
         .await
-        .map(|bytes| bytes.into_bytes())
         .map_err(|error| RangeGetError {
-            source: io::Error::other(format!("S3 range body read failed: {error}")),
+            source: io::Error::other(format!("failed to read S3 suffix range body: {error}")),
             retryable: true,
             throttled: false,
         })?;
@@ -257,7 +251,7 @@ impl SourceClient {
         self.diagnostics.snapshot()
     }
 
-    async fn get_range(&self, start: u64, end_inclusive: u64) -> io::Result<Bytes> {
+    pub(super) async fn get_range(&self, start: u64, end_inclusive: u64) -> io::Result<Bytes> {
         if end_inclusive < start {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -324,75 +318,57 @@ impl SourceClient {
         range_header: &str,
     ) -> std::result::Result<Bytes, RangeGetError> {
         let _active_get = self.diagnostics.track_active_get();
-        let request = self
+        let output = self
             .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&self.key)
-            .range(range_header)
-            .if_match(&self.etag);
-
-        let output = request
-            .customize()
-            .config_override(
-                aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()),
-            )
-            .send()
+            .get_object_range(&self.bucket, &self.key, range_header, Some(&self.etag))
             .await
             .map_err(|error| {
                 self.diagnostics.source_get_request_errors.record(1);
                 range_get_request_error(error)
             })?;
 
-        validate_content_range(output.content_range(), start, end_inclusive, self.len).map_err(
-            |source| RangeGetError {
-                source,
+        validate_content_range(
+            output.content_range.as_deref(),
+            start,
+            end_inclusive,
+            self.len,
+        )
+        .map_err(|source| RangeGetError {
+            source,
+            retryable: true,
+            throttled: false,
+        })?;
+
+        let bytes = output.body.collect_bytes().await.map_err(|error| {
+            self.diagnostics.source_get_body_errors.record(1);
+            RangeGetError {
+                source: io::Error::other(format!("failed to read S3 range body: {error}")),
                 retryable: true,
                 throttled: false,
-            },
-        )?;
-
-        output
-            .body
-            .collect()
-            .await
-            .map(|bytes| bytes.into_bytes())
-            .map_err(|err| {
-                self.diagnostics.source_get_body_errors.record(1);
-                RangeGetError {
-                    source: io::Error::other(format!("S3 range body read failed: {err}")),
-                    retryable: true,
-                    throttled: false,
-                }
+            }
+        })?;
+        let expected_len =
+            usize::try_from(end_inclusive - start + 1).map_err(|_| RangeGetError {
+                source: io::Error::new(io::ErrorKind::InvalidInput, "S3 range is too large"),
+                retryable: false,
+                throttled: false,
+            })?;
+        if bytes.len() == expected_len {
+            Ok(bytes)
+        } else {
+            self.diagnostics.source_get_short_body_errors.record(1);
+            Err(RangeGetError {
+                source: io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "S3 range bytes={start}-{end_inclusive} returned {} bytes, expected {expected_len}",
+                        bytes.len()
+                    ),
+                ),
+                retryable: true,
+                throttled: false,
             })
-            .and_then(|bytes| {
-                let expected_len = usize::try_from(end_inclusive - start + 1).map_err(|_| {
-                    RangeGetError {
-                        source: io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "S3 range is too large",
-                        ),
-                        retryable: false,
-                        throttled: false,
-                    }
-                })?;
-                if bytes.len() == expected_len {
-                    Ok(bytes)
-                } else {
-                    self.diagnostics.source_get_short_body_errors.record(1);
-                    Err(RangeGetError {
-                        source: io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!(
-                                "S3 range bytes={start}-{end_inclusive} returned {} bytes, expected {expected_len}",
-                                bytes.len()
-                            ),
-                        ),
-                        retryable: true,
-                        throttled: false,
-                    })
-                }
-            })
+        }
     }
 }
 
@@ -431,23 +407,19 @@ fn validate_content_range(
     }
 }
 
-fn range_get_request_error(error: SdkError<GetObjectError>) -> RangeGetError {
+fn range_get_request_error(error: AwsError) -> RangeGetError {
     let (retryable, throttled) = match &error {
-        SdkError::ServiceError(service) => {
-            let status = service.raw().status().as_u16();
-            let throttled = service
-                .err()
-                .code()
+        AwsError::ServiceError { status, code, .. } => {
+            let throttled = code
+                .as_deref()
                 .is_some_and(crate::util::is_throttle_error_code);
-            (is_retryable_http_status(status) || throttled, throttled)
+            (is_retryable_http_status(*status) || throttled, throttled)
         }
-        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => (true, false),
-        SdkError::ResponseError(response) => {
-            let status = response.raw().status().as_u16();
-            (is_retryable_http_status(status), status == 429)
+        AwsError::TimeoutError(_) | AwsError::DispatchFailure { .. } => (true, false),
+        AwsError::ResponseError { status, .. } => {
+            (is_retryable_http_status(*status), *status == 429)
         }
-        SdkError::ConstructionFailure(_) => (false, false),
-        _ => (false, false),
+        AwsError::ConstructionFailure(_) => (false, false),
     };
 
     RangeGetError {

@@ -19,10 +19,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aws_sdk_cloudfront::Client as CloudFrontClient;
-use aws_sdk_s3::Client as S3Client;
-use reqwest::Client as HttpClient;
+use bytes::Bytes;
 
+use crate::aws::{HttpBody, HttpClient};
 use crate::deployment::{
     ArchiveExpansionLimits, DeploymentManifest, DeploymentRequest, PlannedAction, PlannedObject,
     PutObjectRetryJitter, PutObjectRetryOptions, RuntimeOptions, TrustedEntryIntegrity,
@@ -31,7 +30,7 @@ use crate::deployment::{
 use crate::diagnostics::DeploymentStats;
 use crate::request::compile_filters;
 use crate::s3::archive::budget::SourceByteBudget;
-use crate::state::AppState;
+use crate::state::test_app_state_with_http;
 
 #[allow(unused_imports)] // the binary includes this module but only dev consumers link it
 pub use super::transfer::bench::{
@@ -316,30 +315,38 @@ impl PlanningBench {
         }
     }
 
-    /// One planning pass against a replay-backed S3 client. The client is built by the
-    /// bench with the replay connector (a dev-dependency, so it cannot appear here);
-    /// the app state, stats, byte budget and filters are constructed inside this
-    /// module, and the provider's own `planEntries` timer is read back from the stats.
-    pub async fn run(&self, source_s3: &S3Client) -> PlanningOutcome {
-        let state = AppState {
-            source_s3: source_s3.clone(),
-            destination_s3: source_s3.clone(),
-            cloudfront: CloudFrontClient::from_conf(
-                aws_sdk_cloudfront::Config::builder()
-                    .behavior_version_latest()
-                    .region(aws_sdk_cloudfront::config::Region::new("us-east-1"))
-                    .credentials_provider(aws_sdk_cloudfront::config::Credentials::new(
-                        "test-access-key",
-                        "test-secret-key",
-                        None,
-                        None,
-                        "shin-bucket-deployment-test",
-                    ))
-                    .build(),
-            ),
-            http: HttpClient::new(),
-            detailed_failure_diagnostics: false,
-        };
+    /// One planning pass against an in-memory ZIP served over ranged HTTP requests.
+    pub async fn run_with_zip(&self, zip: &Bytes) -> PlanningOutcome {
+        let zip = zip.clone();
+        let http = HttpClient::from_handler(move |request| {
+            let total = zip.len();
+            let range = request.headers().get("range").unwrap_or("");
+            let (start, end_inclusive) = if let Some(suffix) = range.strip_prefix("bytes=-") {
+                let want = suffix.parse::<usize>().unwrap_or(total).min(total);
+                (total - want, total - 1)
+            } else if let Some(explicit) = range.strip_prefix("bytes=")
+                && let Some((s, e)) = explicit.split_once('-')
+            {
+                (
+                    s.parse::<usize>().unwrap_or(0),
+                    e.parse::<usize>().unwrap_or(total - 1),
+                )
+            } else {
+                (0, total - 1)
+            };
+            let slice = zip.slice(start..=end_inclusive);
+            http::Response::builder()
+                .status(206)
+                .header("content-length", slice.len().to_string())
+                .header(
+                    "content-range",
+                    format!("bytes {start}-{end_inclusive}/{total}"),
+                )
+                .header("etag", "\"test-etag\"")
+                .body(HttpBody::from(slice))
+                .unwrap()
+        });
+        let state = test_app_state_with_http(http);
         let stats = Arc::new(DeploymentStats::default());
         let budget = SourceByteBudget::new(256 * 1024 * 1024, Arc::clone(&stats), false)
             .expect("valid bench source budget");

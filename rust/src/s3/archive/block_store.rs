@@ -17,12 +17,12 @@ use tokio::time::{Instant, timeout_at};
 use crate::s3::planner::ZipEntryPlan;
 use crate::util::{MAX_DIAGNOSTIC_VALUE_BYTES, sanitize_diagnostic};
 
-use super::SourceClient;
 use super::budget::{SourceBudgetPermit, SourceByteBudget};
 #[cfg(test)]
 use super::diagnostics::SourceDiagnosticsSnapshot;
+use super::{SourceClient, SourceTail};
 
-pub(super) struct EntryAttemptClaim {
+pub(in crate::s3) struct EntryAttemptClaim {
     pub(super) store: Arc<SourceBlockStore>,
     pub(super) indices: Vec<usize>,
     pub(super) armed: bool,
@@ -75,6 +75,7 @@ pub(super) struct SourceBlockSlot {
     pub(super) remaining_claims: usize,
     pub(super) live_claims: usize,
     pub(super) replay_priority: bool,
+    pub(super) is_preloaded: bool,
     pub(super) budget_permit: Option<SourceBudgetPermit>,
     pub(super) status: SourceBlockStatus,
 }
@@ -150,6 +151,16 @@ impl SourceBlockStore {
         options: SourceBlockOptions,
         budget: Arc<SourceByteBudget>,
     ) -> Result<Arc<Self>> {
+        Self::new_with_tail(source, plans, options, budget, None)
+    }
+
+    pub(crate) fn new_with_tail(
+        source: Arc<SourceClient>,
+        plans: &[ZipEntryPlan],
+        options: SourceBlockOptions,
+        budget: Arc<SourceByteBudget>,
+        preloaded_tail: Option<&SourceTail>,
+    ) -> Result<Arc<Self>> {
         let block_bytes = options.block_bytes.max(1);
         let get_concurrency = options.get_concurrency.max(1);
         let options = SourceBlockOptions {
@@ -166,19 +177,38 @@ impl SourceBlockStore {
         source
             .diagnostics
             .record_plan(options, &blocks, plans.len());
-        Ok(Arc::new(Self {
-            source,
-            state: Mutex::new(SourceBlockState {
-                slots: initial_claim_counts(&blocks, plans)
-                    .into_iter()
-                    .map(|remaining_claims| SourceBlockSlot {
+        let slots = initial_claim_counts(&blocks, plans)
+            .into_iter()
+            .zip(&blocks)
+            .map(|(remaining_claims, block)| {
+                if remaining_claims > 0
+                    && let Some(tail) = preloaded_tail
+                    && let Some(slice) = tail.slice_range(block.start, block.end_exclusive)
+                {
+                    SourceBlockSlot {
                         remaining_claims,
                         live_claims: 0,
                         replay_priority: false,
+                        is_preloaded: true,
+                        budget_permit: None,
+                        status: SourceBlockStatus::Ready(slice),
+                    }
+                } else {
+                    SourceBlockSlot {
+                        remaining_claims,
+                        live_claims: 0,
+                        replay_priority: false,
+                        is_preloaded: false,
                         budget_permit: None,
                         status: SourceBlockStatus::Pending,
-                    })
-                    .collect(),
+                    }
+                }
+            })
+            .collect();
+        Ok(Arc::new(Self {
+            source,
+            state: Mutex::new(SourceBlockState {
+                slots,
                 window_committed_bytes: 0,
                 resident_bytes: 0,
                 failure: None,
@@ -606,7 +636,7 @@ impl SourceBlockStore {
         Ok(())
     }
 
-    pub(super) fn claim_zip_entry_attempt(
+    pub(in crate::s3) fn claim_zip_entry_attempt(
         self: &Arc<Self>,
         plan: &ZipEntryPlan,
     ) -> EntryAttemptClaim {
@@ -643,14 +673,18 @@ impl SourceBlockStore {
                     continue;
                 }
                 if matches!(state.slots[index].status, SourceBlockStatus::Ready(_)) {
+                    let was_preloaded = state.slots[index].is_preloaded;
+                    state.slots[index].is_preloaded = false;
                     state.slots[index].budget_permit.take();
                     state.slots[index].status = SourceBlockStatus::Released;
                     self.source.diagnostics.block_releases.record(1);
-                    let block_len = self.blocks[index].len();
-                    state.resident_bytes = state.resident_bytes.saturating_sub(block_len);
-                    state.window_committed_bytes =
-                        state.window_committed_bytes.saturating_sub(block_len);
-                    notify_capacity = true;
+                    if !was_preloaded {
+                        let block_len = self.blocks[index].len();
+                        state.resident_bytes = state.resident_bytes.saturating_sub(block_len);
+                        state.window_committed_bytes =
+                            state.window_committed_bytes.saturating_sub(block_len);
+                        notify_capacity = true;
+                    }
                 } else if matches!(
                     state.slots[index].status,
                     SourceBlockStatus::Pending
@@ -695,6 +729,7 @@ impl SourceBlockStore {
                 } else {
                     self.source.diagnostics.record_replay_claim_after_failure();
                 }
+                slot.is_preloaded = false;
                 slot.status = SourceBlockStatus::Pending;
             }
         }
@@ -836,16 +871,20 @@ impl SourceBlockStore {
                 && slot.remaining_claims == 0
                 && matches!(slot.status, SourceBlockStatus::Ready(_))
             {
+                let was_preloaded = slot.is_preloaded;
+                slot.is_preloaded = false;
                 slot.budget_permit.take();
                 slot.status = SourceBlockStatus::Released;
                 self.source.diagnostics.block_releases.record(1);
-                state.resident_bytes = state
-                    .resident_bytes
-                    .saturating_sub(self.blocks[index].len());
-                state.window_committed_bytes = state
-                    .window_committed_bytes
-                    .saturating_sub(self.blocks[index].len());
-                notify_capacity = true;
+                if !was_preloaded {
+                    state.resident_bytes = state
+                        .resident_bytes
+                        .saturating_sub(self.blocks[index].len());
+                    state.window_committed_bytes = state
+                        .window_committed_bytes
+                        .saturating_sub(self.blocks[index].len());
+                    notify_capacity = true;
+                }
             }
         }
         if notify_capacity {

@@ -13,6 +13,7 @@
 // "never used" warnings for code that is very much used by the provider binary.
 #![allow(dead_code)]
 
+mod aws;
 mod cloudformation;
 mod cloudfront;
 mod deadline;

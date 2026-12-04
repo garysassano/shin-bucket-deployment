@@ -6,11 +6,10 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use aws_sdk_s3::config::{Credentials, Region};
+use aws_lc_rs::digest::{SHA256, digest};
 use bytes::Bytes;
 use md5::{Digest, Md5};
 use serde_json::json;
-use sha2::Sha256;
 use shin_bucket_deployment_handler::bench_internals::{
     TransferBench, TransferFixture, TransferOperation,
 };
@@ -134,7 +133,7 @@ fn fixture(
         spec,
         input,
         output,
-        sha256: hex(&Sha256::digest(&archive)),
+        sha256: hex(digest(&SHA256, &archive).as_ref()),
         method: if method == CompressionMethod::Stored {
             "stored"
         } else {
@@ -148,14 +147,8 @@ fn fixture(
     }
 }
 
-fn check_case(
-    runtime: &Runtime,
-    client: &aws_sdk_s3::Client,
-    fixture: &Fixture,
-    cataloged: bool,
-    operation: TransferOperation,
-) {
-    let bench = TransferBench::new(client, &fixture.spec, cataloged, operation).unwrap();
+fn check_case(runtime: &Runtime, fixture: &Fixture, cataloged: bool, operation: TransferOperation) {
+    let bench = TransferBench::new(&fixture.spec, cataloged, operation).unwrap();
     let outcome = runtime.block_on(bench.run(Some(&fixture.output))).unwrap();
     let decode = matches!(operation, TransferOperation::DecodeValidate);
     let unchanged = matches!(operation, TransferOperation::Unchanged);
@@ -164,12 +157,17 @@ fn check_case(
         assert_eq!(outcome.emitted_bytes, fixture.output.len() as u64);
         let compare = fixture.spec.marker.is_some()
             || (!cataloged && matches!(operation, TransferOperation::Changed));
-        let spooled = compare && fixture.spec.output_size <= TransferBench::spool_limit_bytes();
+        let sync_fast_path =
+            !compare && fixture.spec.marker.is_none() && fixture.spec.size <= 256 * 1024;
+        let spooled = sync_fast_path
+            || (compare && fixture.spec.output_size <= TransferBench::spool_limit_bytes());
         assert_eq!(outcome.spooled, spooled);
-        assert_eq!(
-            outcome.decoded_bytes,
-            fixture.spec.size * (u64::from(compare) + u64::from(!spooled))
-        );
+        let expected_passes = if sync_fast_path {
+            1
+        } else {
+            u64::from(compare) + u64::from(!spooled)
+        };
+        assert_eq!(outcome.decoded_bytes, fixture.spec.size * expected_passes);
     }
     if decode {
         assert_eq!(outcome.decoded_bytes, fixture.input.len() as u64);
@@ -185,7 +183,7 @@ fn check_case(
     }
 }
 
-fn check_corruption(runtime: &Runtime, client: &aws_sdk_s3::Client, fixture: &Fixture) {
+fn check_corruption(runtime: &Runtime, fixture: &Fixture) {
     for operation in [
         TransferOperation::DecodeValidate,
         TransferOperation::ColdCreate,
@@ -203,7 +201,7 @@ fn check_corruption(runtime: &Runtime, client: &aws_sdk_s3::Client, fixture: &Fi
                 }
                 _ => unreachable!(),
             }
-            let bench = TransferBench::new(client, &damaged, true, operation).unwrap();
+            let bench = TransferBench::new(&damaged, true, operation).unwrap();
             assert!(
                 runtime.block_on(bench.run(None)).is_err(),
                 "{operation:?} accepted {corruption}"
@@ -238,24 +236,11 @@ fn main() {
             ),
         }
     };
-    let build_id = hex(&Sha256::digest(provenance.as_bytes()));
+    let build_id = hex(digest(&SHA256, provenance.as_bytes()).as_ref());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let client = {
-        let _guard = runtime.enter();
-        aws_sdk_s3::Client::from_conf(
-            aws_sdk_s3::Config::builder()
-                .behavior_version_latest()
-                .region(Region::new("us-east-1"))
-                .credentials_provider(Credentials::new(
-                    "fixture", "fixture", None, None, "fixture",
-                ))
-                .endpoint_url("http://127.0.0.1:1")
-                .build(),
-        )
-    };
     let mut cases = 0;
     for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
         for repetitive in [false, true] {
@@ -264,7 +249,7 @@ fn main() {
                     let fixture =
                         fixture(size, repetitive, markers, method, fixture_dir.as_deref());
                     if check_only && size == 16 * 1024 && !repetitive {
-                        check_corruption(&runtime, &client, &fixture);
+                        check_corruption(&runtime, &fixture);
                     }
                     for cataloged in [false, true] {
                         for operation in [
@@ -277,31 +262,22 @@ fn main() {
                                 continue;
                             }
                             // Exact bytes and branch outcomes double as the untimed warmup.
-                            check_case(&runtime, &client, &fixture, cataloged, operation);
+                            check_case(&runtime, &fixture, cataloged, operation);
                             cases += 1;
                             if check_only {
                                 continue;
                             }
                             for sample in 1..=SAMPLES {
-                                let bench = TransferBench::new(
-                                    &client,
-                                    &fixture.spec,
-                                    cataloged,
-                                    operation,
-                                )
-                                .unwrap();
+                                let bench = TransferBench::new(&fixture.spec, cataloged, operation)
+                                    .unwrap();
                                 let started = Instant::now();
                                 let outcome = runtime.block_on(bench.run(None)).unwrap();
                                 let elapsed_nanos = started.elapsed().as_nanos() as u64;
                                 // Allocation instrumentation affects wall time: use a separate
                                 // pass on this same thread and drain all spawned producer tasks.
-                                let allocation_bench = TransferBench::new(
-                                    &client,
-                                    &fixture.spec,
-                                    cataloged,
-                                    operation,
-                                )
-                                .unwrap();
+                                let allocation_bench =
+                                    TransferBench::new(&fixture.spec, cataloged, operation)
+                                        .unwrap();
                                 let allocations = allocation_counter::measure(|| {
                                     black_box(
                                         runtime.block_on(allocation_bench.run(None)).unwrap(),

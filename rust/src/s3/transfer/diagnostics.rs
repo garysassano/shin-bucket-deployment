@@ -3,10 +3,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use serde::Serialize;
 use tokio::time::Instant;
 
+use crate::aws::AwsError;
 use crate::deployment::PutObjectRetryOptions;
 use crate::diagnostics::{
     CopyObjectStats, DeploymentStats, DiagnosticRangeStats, MAX_FAILURE_DIAGNOSTIC_GROUPS,
@@ -69,12 +69,11 @@ struct PutObjectAttemptFailureEvent<'a> {
     failure: &'a PutObjectFailureStateStats,
 }
 
-pub(super) fn is_conditional_write_conflict<E: ProvideErrorMetadata>(error: &SdkError<E>) -> bool {
-    if let SdkError::ServiceError(service) = error {
-        let status = service.raw().status().as_u16();
-        if status == 409 || status == 412 {
-            return true;
-        }
+pub(super) fn is_conditional_write_conflict(error: &AwsError) -> bool {
+    if let AwsError::ServiceError { status, .. } = error
+        && (*status == 409 || *status == 412)
+    {
+        return true;
     }
 
     matches!(
@@ -83,23 +82,20 @@ pub(super) fn is_conditional_write_conflict<E: ProvideErrorMetadata>(error: &Sdk
     )
 }
 
-pub(super) fn is_retryable_conditional_write_conflict<E: ProvideErrorMetadata>(
-    error: &SdkError<E>,
-) -> bool {
-    if let SdkError::ServiceError(service) = error
-        && service.raw().status().as_u16() == 409
+pub(super) fn is_retryable_conditional_write_conflict(error: &AwsError) -> bool {
+    if let AwsError::ServiceError { status, .. } = error
+        && *status == 409
     {
         return true;
     }
     write_error_code(error).as_deref() == Some("ConditionalRequestConflict")
 }
 
-pub(super) fn is_retryable_write_error<E: ProvideErrorMetadata>(error: &SdkError<E>) -> bool {
+pub(super) fn is_retryable_write_error(error: &AwsError) -> bool {
     match error {
-        SdkError::ServiceError(service) => {
-            let status = service.raw().status().as_u16();
-            is_retryable_http_status(status)
-                || service.err().code().is_some_and(|code| {
+        AwsError::ServiceError { status, code, .. } => {
+            is_retryable_http_status(*status)
+                || code.as_deref().is_some_and(|code| {
                     crate::util::is_throttle_error_code(code)
                         || matches!(
                             code,
@@ -107,13 +103,9 @@ pub(super) fn is_retryable_write_error<E: ProvideErrorMetadata>(error: &SdkError
                         )
                 })
         }
-        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => true,
-        SdkError::ResponseError(response) => {
-            let status = response.raw().status().as_u16();
-            is_retryable_http_status(status)
-        }
-        SdkError::ConstructionFailure(_) => false,
-        _ => false,
+        AwsError::TimeoutError(_) | AwsError::DispatchFailure { .. } => true,
+        AwsError::ResponseError { status, .. } => is_retryable_http_status(*status),
+        AwsError::ConstructionFailure(_) => false,
     }
 }
 
@@ -150,11 +142,7 @@ impl WriteDiagnostics {
         self.detailed.is_some()
     }
 
-    pub(super) fn record_failure<E: ProvideErrorMetadata>(
-        &self,
-        error: &SdkError<E>,
-        throttled: bool,
-    ) {
+    pub(super) fn record_failure(&self, error: &AwsError, throttled: bool) {
         self.failed_attempts.fetch_add(1, Ordering::Relaxed);
         if throttled {
             self.throttled_attempts.fetch_add(1, Ordering::Relaxed);
@@ -164,9 +152,9 @@ impl WriteDiagnostics {
         *failures.entry(code).or_default() += 1;
     }
 
-    pub(super) fn record_put_failure<E: ProvideErrorMetadata>(
+    pub(super) fn record_put_failure(
         &self,
-        error: &SdkError<E>,
+        error: &AwsError,
         throttled: bool,
         elapsed: Duration,
         payload: &UploadPayload,
@@ -397,19 +385,8 @@ pub(super) fn sanitize_diagnostic_label(value: &str) -> String {
     }
 }
 
-pub(super) fn dispatch_failure_kind<E>(error: &SdkError<E>) -> Option<&'static str> {
-    let SdkError::DispatchFailure(dispatch) = error else {
-        return None;
-    };
-    Some(if dispatch.is_timeout() {
-        "timeout"
-    } else if dispatch.is_io() {
-        "io"
-    } else if dispatch.is_user() {
-        "user"
-    } else {
-        "other"
-    })
+pub(super) fn dispatch_failure_kind(error: &AwsError) -> Option<&'static str> {
+    error.dispatch_failure_kind()
 }
 
 fn log_put_attempt_failure(failure: &PutObjectFailureStateStats) {
@@ -433,15 +410,8 @@ pub(super) fn serialize_put_attempt_failure(
     })
 }
 
-pub(super) fn write_error_kind<E>(error: &SdkError<E>) -> &'static str {
-    match error {
-        SdkError::ConstructionFailure(_) => "ConstructionFailure",
-        SdkError::TimeoutError(_) => "TimeoutError",
-        SdkError::DispatchFailure(_) => "DispatchFailure",
-        SdkError::ResponseError(_) => "ResponseError",
-        SdkError::ServiceError(_) => "ServiceError",
-        _ => "SdkError",
-    }
+pub(super) fn write_error_kind(error: &AwsError) -> &'static str {
+    error.error_kind()
 }
 
 pub(super) fn log_source_diagnostics(
@@ -566,27 +536,20 @@ pub(super) fn log_copy_diagnostics(
     );
 }
 
-pub(super) fn write_error_code<E: ProvideErrorMetadata>(error: &SdkError<E>) -> Option<String> {
-    match error {
-        SdkError::ServiceError(service) => service.err().code().map(ToOwned::to_owned),
-        _ => None,
-    }
+pub(super) fn write_error_code(error: &AwsError) -> Option<String> {
+    error.service_code().map(ToOwned::to_owned)
 }
 
-pub(super) fn write_error_message<E>(error: &SdkError<E>) -> String
-where
-    E: ProvideErrorMetadata + std::fmt::Display,
-{
+pub(super) fn write_error_message(error: &AwsError) -> String {
     match error {
-        SdkError::ServiceError(service) => service
-            .err()
-            .message()
-            .unwrap_or("service error")
-            .to_string(),
-        SdkError::ConstructionFailure(error) => format!("construction failure: {error:?}"),
-        SdkError::TimeoutError(error) => format!("timeout: {error:?}"),
-        SdkError::DispatchFailure(error) => format!("dispatch failure: {error:?}"),
-        SdkError::ResponseError(error) => format!("response error: {error:?}"),
-        _ => error.to_string(),
+        AwsError::ServiceError { message, .. } => {
+            message.as_deref().unwrap_or("service error").to_string()
+        }
+        AwsError::ConstructionFailure(msg) => format!("construction failure: {msg}"),
+        AwsError::TimeoutError(msg) => format!("timeout: {msg}"),
+        AwsError::DispatchFailure { message, .. } => format!("dispatch failure: {message}"),
+        AwsError::ResponseError { status, message } => {
+            format!("response error (HTTP {status}): {message}")
+        }
     }
 }

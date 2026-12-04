@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 
-use aws_sdk_s3::primitives::{ByteStream, SdkBody};
+use std::io::Read as _;
+
 use bytes::{BufMut, Bytes, BytesMut};
 use crc32fast::Hasher as Crc32Hasher;
 use futures_util::FutureExt;
@@ -16,6 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
+use crate::aws::HttpBody;
 use crate::diagnostics::{DeploymentStats, SourceFetchPhase, TransferFetchStats};
 use crate::replace::{MarkerReplacements, ReplacementOptions, ReplacementResult};
 
@@ -34,6 +36,10 @@ const LOCAL_FILE_NAME_LEN_OFFSET: usize = 26;
 const LOCAL_EXTRA_FIELD_LEN_OFFSET: usize = 28;
 const GENERAL_PURPOSE_ENCRYPTED: u16 = 1 << 0;
 const GENERAL_PURPOSE_STRONG_ENCRYPTION: u16 = 1 << 6;
+/// Entries at or below this uncompressed size are decoded synchronously into a
+/// contiguous `Bytes` payload without spawning a producer task, channel, or async
+/// decompression wrapper, and uploaded with an upfront `Content-MD5` header.
+pub(crate) const SMALL_ENTRY_SYNC_DECODE_MAX_BYTES: u64 = 256 * 1024;
 
 type BodyError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -401,7 +407,11 @@ async fn open_entry_data_reader_with_claim(
         ));
     }
 
+    let header_fetch_started = stats.as_ref().map(|_| std::time::Instant::now());
     let header = read_local_file_header(&store, &plan, header_end_exclusive).await?;
+    if let (Some(fetch_stats), Some(started)) = (&stats, header_fetch_started) {
+        record_transfer_fetch_wait(fetch_stats, started.elapsed());
+    }
     let signature = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
     if signature != LOCAL_FILE_HEADER_SIGNATURE {
         return Err(invalid_entry(
@@ -484,6 +494,22 @@ async fn open_entry_data_reader_with_claim(
 ///
 /// The loop terminates because every iteration either copies at least one byte or errors:
 /// `slice_from` fails when no planned block covers `position`.
+fn record_transfer_fetch_wait(fetch_stats: &TransferFetchStats, elapsed: std::time::Duration) {
+    let micros = crate::util::duration_micros(elapsed);
+    match fetch_stats.phase {
+        SourceFetchPhase::Prepare => {
+            fetch_stats
+                .stats
+                .add_transfer_prepare_source_wait_micros(micros);
+        }
+        SourceFetchPhase::Put => {
+            fetch_stats
+                .stats
+                .add_transfer_put_source_wait_micros(micros);
+        }
+    }
+}
+
 async fn read_local_file_header(
     store: &Arc<SourceBlockStore>,
     plan: &ZipEntryPlan,
@@ -611,19 +637,7 @@ impl EntryDataReader {
                 // the counter of whichever phase span drove the reader.
                 if let (Some(started), Some(fetch_stats)) = (self.fetch_started.take(), &self.stats)
                 {
-                    let micros = crate::util::duration_micros(started.elapsed());
-                    match fetch_stats.phase {
-                        SourceFetchPhase::Prepare => {
-                            fetch_stats
-                                .stats
-                                .add_transfer_prepare_source_wait_micros(micros);
-                        }
-                        SourceFetchPhase::Put => {
-                            fetch_stats
-                                .stats
-                                .add_transfer_put_source_wait_micros(micros);
-                        }
-                    }
+                    record_transfer_fetch_wait(fetch_stats, started.elapsed());
                 }
                 result?
             }
@@ -692,7 +706,7 @@ pub(crate) fn zip_entry_body(
     body_state: Arc<UploadBodyState>,
     attempts: Arc<AtomicUsize>,
     stats: Option<TransferFetchStats>,
-) -> ByteStream {
+) -> HttpBody {
     zip_entry_body_inner(
         store,
         plan.into(),
@@ -712,7 +726,7 @@ pub(crate) fn marker_zip_entry_body(
     attempts: Arc<AtomicUsize>,
     marker: MarkerBodyContext,
     stats: Option<TransferFetchStats>,
-) -> ByteStream {
+) -> HttpBody {
     zip_entry_body_inner(
         store,
         plan.into(),
@@ -732,23 +746,15 @@ fn zip_entry_body_inner(
     attempts: Arc<AtomicUsize>,
     marker: Option<MarkerBodyContext>,
     stats: Option<TransferFetchStats>,
-) -> ByteStream {
-    ByteStream::new(SdkBody::retryable(move || {
-        zip_entry_sdk_body(
-            ReceiverBodyInit {
-                store: store.clone(),
-                plan: std::sync::Arc::clone(&plan),
-                body_state: Arc::clone(&body_state),
-                attempts: Arc::clone(&attempts),
-                marker: marker.clone(),
-                stats: stats.clone(),
-            },
-            content_length,
-        )
-    }))
-}
-
-fn zip_entry_sdk_body(init: ReceiverBodyInit, content_length: u64) -> SdkBody {
+) -> HttpBody {
+    let init = ReceiverBodyInit {
+        store,
+        plan,
+        body_state,
+        attempts,
+        marker,
+        stats,
+    };
     let diagnostics = init
         .body_state
         .detailed_failure_diagnostics_enabled()
@@ -764,7 +770,7 @@ fn zip_entry_sdk_body(init: ReceiverBodyInit, content_length: u64) -> SdkBody {
                 snapshot_published: false,
             })
         });
-    SdkBody::from_body_1_x(ReceiverBody {
+    HttpBody::from_body(ReceiverBody {
         init: Some(init),
         receiver: None,
         producer: None,
@@ -772,6 +778,214 @@ fn zip_entry_sdk_body(init: ReceiverBodyInit, content_length: u64) -> SdkBody {
         complete: false,
         diagnostics,
     })
+}
+
+/// Decodes a small marker-free ZIP entry directly from `SourceBlockStore` into a
+/// contiguous validated `Bytes` buffer + lowercase hex MD5, bypassing per-entry Tokio
+/// task spawns, `mpsc` channels, `BufReader`, and async decompression wrappers.
+///
+/// All source block claims are released before returning.
+pub(crate) async fn decode_small_zip_entry_sync(
+    store: &Arc<SourceBlockStore>,
+    plan: &ZipEntryPlan,
+    stats: Option<&TransferFetchStats>,
+) -> io::Result<(Bytes, String)> {
+    let attempt_claim = store.claim_zip_entry_attempt(plan);
+    let header_end_exclusive = plan
+        .source_offset
+        .checked_add(LOCAL_FILE_HEADER_LEN as u64)
+        .ok_or_else(|| invalid_entry(plan, "local file header offset overflowed"))?;
+    if header_end_exclusive > plan.source_span_end_exclusive {
+        return Err(invalid_entry(
+            plan,
+            "local file header extends beyond the planned source span",
+        ));
+    }
+
+    let fetch_started = stats.map(|_| std::time::Instant::now());
+    let header = read_local_file_header(store, plan, header_end_exclusive).await?;
+    let (data_offset, data_end_exclusive) = parse_and_validate_local_header(&header, plan)?;
+
+    let remaining_blocks = attempt_claim.activate()?;
+    let compressed = read_span_from_store(store, data_offset, data_end_exclusive).await;
+    if let (Some(started), Some(fetch_stats)) = (fetch_started, stats) {
+        let micros = crate::util::duration_micros(started.elapsed());
+        match fetch_stats.phase {
+            SourceFetchPhase::Prepare => fetch_stats
+                .stats
+                .add_transfer_prepare_source_wait_micros(micros),
+            SourceFetchPhase::Put => fetch_stats
+                .stats
+                .add_transfer_put_source_wait_micros(micros),
+        }
+    }
+    for index in remaining_blocks {
+        store.release_block_reader(index);
+    }
+    store.source.diagnostics.record_reader_finished();
+
+    let compressed = compressed?;
+    decode_validated_payload_bytes(compressed, plan)
+}
+
+/// Decodes a ZIP entry whose complete source span (`plan.source_offset..plan.source_span_end_exclusive`)
+/// is already resident in memory (for example from the initial suffix-range GET).
+pub(crate) fn decode_preloaded_zip_entry_sync(
+    raw_span: &Bytes,
+    plan: &ZipEntryPlan,
+) -> io::Result<(Bytes, String)> {
+    if raw_span.len() < LOCAL_FILE_HEADER_LEN {
+        return Err(invalid_entry(
+            plan,
+            "local file header extends beyond the planned source span",
+        ));
+    }
+    let header: [u8; LOCAL_FILE_HEADER_LEN] = raw_span[..LOCAL_FILE_HEADER_LEN]
+        .try_into()
+        .map_err(|_| invalid_entry(plan, "local file header length mismatch"))?;
+    let (data_offset, data_end_exclusive) = parse_and_validate_local_header(&header, plan)?;
+    let rel_start = usize::try_from(data_offset - plan.source_offset)
+        .map_err(|_| invalid_entry(plan, "local file data offset overflowed"))?;
+    let rel_end = usize::try_from(data_end_exclusive - plan.source_offset)
+        .map_err(|_| invalid_entry(plan, "local file compressed data offset overflowed"))?;
+    if rel_end > raw_span.len() {
+        return Err(invalid_entry(
+            plan,
+            "local file data extends beyond the planned source span",
+        ));
+    }
+    let compressed = raw_span.slice(rel_start..rel_end);
+    decode_validated_payload_bytes(compressed, plan)
+}
+
+fn parse_and_validate_local_header(
+    header: &[u8; LOCAL_FILE_HEADER_LEN],
+    plan: &ZipEntryPlan,
+) -> io::Result<(u64, u64)> {
+    let signature = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    if signature != LOCAL_FILE_HEADER_SIGNATURE {
+        return Err(invalid_entry(
+            plan,
+            format!(
+                "unexpected local file header signature {signature:#x} at offset {}",
+                plan.source_offset
+            ),
+        ));
+    }
+    let flags = u16::from_le_bytes([
+        header[LOCAL_GENERAL_PURPOSE_FLAG_OFFSET],
+        header[LOCAL_GENERAL_PURPOSE_FLAG_OFFSET + 1],
+    ]);
+    if flags & GENERAL_PURPOSE_ENCRYPTED != 0 || flags & GENERAL_PURPOSE_STRONG_ENCRYPTION != 0 {
+        return Err(invalid_entry(
+            plan,
+            "encrypted ZIP entries are not supported",
+        ));
+    }
+    let local_compression = u16::from_le_bytes([
+        header[LOCAL_COMPRESSION_OFFSET],
+        header[LOCAL_COMPRESSION_OFFSET + 1],
+    ]);
+    if local_compression != plan.compression_code {
+        return Err(invalid_entry(
+            plan,
+            format!(
+                "local compression method {local_compression} does not match central directory method {}",
+                plan.compression_code
+            ),
+        ));
+    }
+    let file_name_len = u16::from_le_bytes([
+        header[LOCAL_FILE_NAME_LEN_OFFSET],
+        header[LOCAL_FILE_NAME_LEN_OFFSET + 1],
+    ]) as u64;
+    let extra_field_len = u16::from_le_bytes([
+        header[LOCAL_EXTRA_FIELD_LEN_OFFSET],
+        header[LOCAL_EXTRA_FIELD_LEN_OFFSET + 1],
+    ]) as u64;
+    let data_offset = plan
+        .source_offset
+        .checked_add(LOCAL_FILE_HEADER_LEN as u64)
+        .and_then(|offset| offset.checked_add(file_name_len))
+        .and_then(|offset| offset.checked_add(extra_field_len))
+        .ok_or_else(|| invalid_entry(plan, "local file data offset overflowed"))?;
+    let data_end_exclusive = data_offset
+        .checked_add(plan.compressed_size)
+        .ok_or_else(|| invalid_entry(plan, "local file compressed data offset overflowed"))?;
+    if data_end_exclusive > plan.source_span_end_exclusive {
+        return Err(invalid_entry(
+            plan,
+            "local file data extends beyond the planned source span",
+        ));
+    }
+    Ok((data_offset, data_end_exclusive))
+}
+
+async fn read_span_from_store(
+    store: &Arc<SourceBlockStore>,
+    start: u64,
+    end_exclusive: u64,
+) -> io::Result<Bytes> {
+    if start == end_exclusive {
+        return Ok(Bytes::new());
+    }
+    let first = store.slice_from(start, end_exclusive).await?.bytes;
+    let total_len = usize::try_from(end_exclusive - start)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source range too large"))?;
+    if first.len() == total_len {
+        return Ok(first);
+    }
+    let mut stitched = Vec::with_capacity(total_len);
+    stitched.extend_from_slice(&first);
+    let mut position = start + first.len() as u64;
+    while position < end_exclusive {
+        let next = store.slice_from(position, end_exclusive).await?.bytes;
+        if next.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "entry source range returned no data before EOF",
+            ));
+        }
+        stitched.extend_from_slice(&next);
+        position += next.len() as u64;
+    }
+    Ok(Bytes::from(stitched))
+}
+
+fn decode_validated_payload_bytes(
+    compressed: Bytes,
+    plan: &ZipEntryPlan,
+) -> io::Result<(Bytes, String)> {
+    let decoded = match plan.compression_code {
+        0 => {
+            validate_zip_entry_size_not_exceeded(plan, compressed.len() as u64)?;
+            compressed
+        }
+        8 => {
+            let expected = usize::try_from(plan.size)
+                .map_err(|_| invalid_entry(plan, "entry size does not fit in memory"))?;
+            let mut decoder = flate2::read::DeflateDecoder::new(compressed.as_ref());
+            let mut out = Vec::with_capacity(expected);
+            let mut limited = (&mut decoder).take(plan.size.saturating_add(1));
+            limited.read_to_end(&mut out)?;
+            validate_zip_entry_size_not_exceeded(plan, out.len() as u64)?;
+            Bytes::from(out)
+        }
+        _ => {
+            return Err(invalid_entry(
+                plan,
+                format!("unsupported compression method {}", plan.compression_code),
+            ));
+        }
+    };
+
+    let crc32 = crc32fast::hash(&decoded);
+    validate_zip_entry_output(plan, decoded.len() as u64, crc32)?;
+    let mut md5 = Md5::new();
+    md5.update(&decoded);
+    let md5_hex = finalize_digest(md5);
+    plan.validate_trusted_md5(&md5_hex)?;
+    Ok((decoded, md5_hex))
 }
 
 /// Planning variant that retains the replaced output while it fits `spool_limit_bytes`.

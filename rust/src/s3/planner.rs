@@ -3,13 +3,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 use anyhow::{Context, Result, anyhow};
-use async_zip::base::read::seek::ZipFileReader;
-use async_zip::{Compression, StoredZipEntry};
 use crc32fast::Hasher as Crc32Hasher;
 use futures_util::{StreamExt, TryStreamExt};
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
+use crate::aws::sha256_bytes;
 use crate::deployment::{
     ArchiveExpansionLimits, DeploymentManifest, DeploymentRequest, Filters, PlannedAction,
     PlannedObject, SourceArchive, TrustedEntryIntegrity,
@@ -21,10 +19,12 @@ use crate::util::{MAX_DIAGNOSTIC_VALUE_BYTES, sanitize_diagnostic};
 
 use super::archive::block_store::{SourceBlockOptions, SourceBlockStore};
 use super::archive::budget::SourceByteBudget;
-use super::archive::directory::metadata_scan_chunk_bytes;
-use super::archive::directory::prepare_zip_directory_reader;
+use super::archive::directory::{
+    CentralDirectoryEntry, metadata_scan_chunk_bytes, prepare_zip_directory, read_preloaded_span,
+};
 use super::archive::entry::{
-    validate_zip_entry_output, validate_zip_entry_size_not_exceeded, zip_entry_reader,
+    decode_preloaded_zip_entry_sync, validate_zip_entry_output,
+    validate_zip_entry_size_not_exceeded, zip_entry_reader,
 };
 use super::archive::{PreparedSource, SourceTail, prepare_source_zip};
 use super::destination::{
@@ -230,8 +230,10 @@ async fn plan_archive_sources(
             .ok_or_else(|| anyhow!("source archive {source_index} was not prepared"))?;
         let archive_index = archives.len();
         stats.add_source_archive(source.len());
+        let saved_tail = tail.clone();
         archives.push(SourceArchive {
             source: source.clone(),
+            tail: None,
         });
 
         let started = std::time::Instant::now();
@@ -264,7 +266,12 @@ async fn plan_archive_sources(
         stats.add_plan_source_heads_micros(crate::util::duration_micros(
             started.elapsed().saturating_sub(planning_elapsed),
         ));
-        planned?;
+        let central_directory_start = planned?;
+        // Retain the already-fetched suffix tail for transfer when it reaches into the
+        // entry data region (which includes the entire archive for small zips).
+        if saved_tail.start < central_directory_start {
+            archives[archive_index].tail = Some(saved_tail);
+        }
         next = prefetched.transpose()?;
     }
 
@@ -452,23 +459,20 @@ async fn source_object_metadata(
 ) -> Result<(String, u64)> {
     let response = state
         .source_s3
-        .head_object()
-        .bucket(bucket)
-        .key(key)
-        .send()
+        .head_object(bucket, key, true)
         .await
         .with_context(|| {
-        format!(
-            "failed to read source object metadata s3://{bucket}/{key}; source buckets must be in the provider's AWS Region"
-        )
-    })?;
+            format!(
+                "failed to read source object metadata s3://{bucket}/{key}; source buckets must be in the provider's AWS Region"
+            )
+        })?;
 
     let size = response
-        .content_length()
-        .and_then(|size| u64::try_from(size).ok())
+        .content_length
         .ok_or_else(|| anyhow!("source object metadata did not contain a valid content length"))?;
     let etag = response
-        .e_tag()
+        .etag
+        .as_deref()
         .and_then(normalize_etag)
         .ok_or_else(|| anyhow!("source object metadata did not contain a usable ETag"))?;
     Ok((etag, size))
@@ -481,19 +485,15 @@ async fn add_archive_entries_to_manifest(
     tail: SourceTail,
     context: ArchivePlanningContext<'_>,
     manifest: &mut DeploymentManifest,
-) -> Result<()> {
+) -> Result<u64> {
     let ArchivePlanningContext {
         request,
         filters,
         stats,
         source_budget,
     } = context;
-    // planDirectory: EOCD scan, central-directory fetch, and the parser
-    // construction that parses it. The S3 GETs inside this stage are the prime
-    // suspect for making planning look CPU-heavy while actually waiting on S3,
-    // which is why the fetch and its parse share one bucket.
     let started_directory = std::time::Instant::now();
-    let prepared = prepare_zip_directory_reader(
+    let prepared = prepare_zip_directory(
         source.clone(),
         request.runtime.source_block_bytes,
         std::sync::Arc::clone(&source_budget),
@@ -505,17 +505,10 @@ async fn add_archive_entries_to_manifest(
     )
     .await?;
     let central_directory_start = prepared.central_directory_start;
+    let entries = &prepared.entries;
+    let preloaded = &prepared.preloaded;
     let _planning_permit = prepared._planning_permit;
-    let reader = ZipFileReader::with_tokio(prepared.reader)
-        .await
-        .context("failed to read zip archive central directory")?;
-    let entries = reader.file().entries();
     stats.add_plan_directory_micros(crate::util::duration_micros(started_directory.elapsed()));
-    // planValidation (per-archive half): directory-level invariants. The
-    // catalog-to-ZIP half of this bucket is charged inside
-    // `load_authenticated_catalog`, and the phase-level half (deployment
-    // preflight) in `s3.rs`; see the accounting rules at the `PhaseMillis`
-    // definition site in `diagnostics.rs`.
     let started_validation = std::time::Instant::now();
     let source_offsets =
         validate_archive_directory(entries, source.len(), central_directory_start)?;
@@ -526,6 +519,7 @@ async fn add_archive_entries_to_manifest(
             request,
             stats,
             entries,
+            preloaded,
             &source_offsets,
             central_directory_start,
             &expected.sha256,
@@ -563,7 +557,6 @@ async fn add_archive_entries_to_manifest(
         );
         HashMap::new()
     };
-    // planEntries: the per-entry manifest loop.
     let started_entries = std::time::Instant::now();
     let mut seen = HashSet::new();
 
@@ -589,7 +582,7 @@ async fn add_archive_entries_to_manifest(
             stats.add_marker_entry();
         }
 
-        let source_offset = stored.header_offset();
+        let source_offset = stored.header_offset;
         if source_offset >= source.len() {
             return Err(anyhow!(
                 "local file header offset {source_offset} for `{}` is outside source ZIP length {}",
@@ -597,16 +590,6 @@ async fn add_archive_entries_to_manifest(
                 source.len()
             ));
         }
-        // `source_span_end_exclusive` is what keeps an entry's bytes out of the central directory:
-        // `open_entry_data_reader` refuses a local header or data range extending past it,
-        // so a hostile archive fails when the entry is opened rather than reading
-        // directory bytes as entry content.
-        //
-        // The `.min` is defense in depth rather than the operative check — every offset
-        // reaching here has already been proven to precede `central_directory_start` by
-        // `validate_archive_directory`, so `next_source_offset` cannot return a larger
-        // value. It is kept so this span stays self-evidently bounded without depending on
-        // a precondition established in another function; don't drop it as redundant.
         let source_span_end_exclusive = next_source_offset(&source_offsets, source_offset)
             .unwrap_or(central_directory_start)
             .min(central_directory_start);
@@ -618,9 +601,6 @@ async fn add_archive_entries_to_manifest(
         }
 
         let trusted_integrity = catalog.get(relative_key.as_ref()).cloned();
-        // The map key and `PlannedObject::relative_key` hold the same string. Build the
-        // planned object from one clone and move the original into the map, rather than
-        // allocating twice per entry.
         let relative_key = relative_key.into_owned();
         let planned = PlannedObject {
             relative_key: relative_key.clone(),
@@ -628,10 +608,10 @@ async fn add_archive_entries_to_manifest(
             action: PlannedAction::ZipEntry {
                 archive_index,
                 source_index,
-                size: stored.uncompressed_size(),
-                compressed_size: stored.compressed_size(),
-                compression_code: u16::from(stored.compression()),
-                crc32: stored.crc32(),
+                size: stored.uncompressed_size,
+                compressed_size: stored.compressed_size,
+                compression_code: stored.compression_code,
+                crc32: stored.crc32,
                 trusted_integrity,
                 source_offset,
                 source_span_end_exclusive,
@@ -641,7 +621,7 @@ async fn add_archive_entries_to_manifest(
     }
     stats.add_plan_entries_micros(crate::util::duration_micros(started_entries.elapsed()));
 
-    Ok(())
+    Ok(central_directory_start)
 }
 
 pub(super) fn insert_manifest_object(manifest: &mut DeploymentManifest, planned: PlannedObject) {
@@ -666,39 +646,30 @@ fn planned_action_source_index(action: &PlannedAction) -> usize {
     }
 }
 
-// Eight closely related planning inputs; the codebase precedent for a private
-// planner helper of this shape is an explicit allow rather than a context
-// struct (see `archive/entry.rs` and `destination.rs`).
 #[allow(clippy::too_many_arguments)]
 async fn load_authenticated_catalog(
     source: std::sync::Arc<super::archive::SourceClient>,
     request: &DeploymentRequest,
     stats: &DeploymentStats,
-    entries: &[StoredZipEntry],
+    entries: &[CentralDirectoryEntry],
+    preloaded: &BTreeMap<u64, bytes::Bytes>,
     source_offsets: &[u64],
     central_directory_start: u64,
     expected_sha256: &[u8; 32],
     source_budget: std::sync::Arc<SourceByteBudget>,
 ) -> Result<HashMap<String, TrustedEntryIntegrity>> {
-    // planCatalog: locating the catalog entry, its ranged GET, decompression,
-    // CRC, SHA-256 authentication, and JSON parse — everything up to and
-    // including `authenticate_catalog_bytes`. The catalog-to-ZIP validation
-    // below is charged to `planValidation`, the documented validation bucket:
-    // fetching and authenticating the catalog object is not validating the
-    // archive against it. See the accounting rules at the `PhaseMillis`
-    // definition site in `diagnostics.rs`.
     let started_catalog = std::time::Instant::now();
     let stored = authenticated_catalog_entry(entries)?;
 
-    if stored.uncompressed_size() > EMBEDDED_CATALOG_MAX_BYTES
-        || stored.compressed_size() > EMBEDDED_CATALOG_MAX_BYTES
+    if stored.uncompressed_size > EMBEDDED_CATALOG_MAX_BYTES
+        || stored.compressed_size > EMBEDDED_CATALOG_MAX_BYTES
     {
         return Err(anyhow!("embedded source catalog exceeds its size limit"));
     }
     validate_archive_expansion(
         EMBEDDED_CATALOG_PATH,
-        stored.uncompressed_size(),
-        stored.compressed_size(),
+        stored.uncompressed_size,
+        stored.compressed_size,
         request.archive_expansion,
     )?;
 
@@ -707,85 +678,88 @@ async fn load_authenticated_catalog(
         0,
         stored,
         EMBEDDED_CATALOG_PATH.to_string(),
-        next_source_offset(source_offsets, stored.header_offset())
+        next_source_offset(source_offsets, stored.header_offset)
             .unwrap_or(central_directory_start)
             .min(central_directory_start),
     )?;
 
-    // Charge the catalog against the source budget before allocating anything for it.
-    // Planning is sequential, so the only permit outstanding here is this archive's
-    // central-directory reservation: a refusal means the configured budget cannot fit
-    // planning and this catalog together, which no amount of waiting would change.
     let catalog_permit = source_budget
-        .try_reserve_planning(catalog_memory_estimate(stored.uncompressed_size())?)
+        .try_reserve_planning(catalog_memory_estimate(stored.uncompressed_size)?)
         .map_err(|error| catalog_budget_error(error.to_string()))?;
-    // The store below still has to fetch at least one block while that permit is held.
-    // Checking now turns what would otherwise be a deadlock into an actionable error.
-    if !source_budget.can_reserve_additional(catalog_source_block_bytes(request, &plan)) {
-        return Err(catalog_budget_error(
-            "no room remains for the source block that reads it".to_string(),
-        ));
-    }
 
-    let store = SourceBlockStore::new(
-        source.clone(),
-        std::slice::from_ref(&plan),
-        SourceBlockOptions {
-            block_bytes: request.runtime.source_block_bytes,
-            merge_gap_bytes: request.runtime.source_block_merge_gap_bytes,
-            get_concurrency: request.runtime.source_get_concurrency,
-            window_bytes: source_window_bytes_for_archive(&request.runtime, source.len(), 1),
-        },
-        source_budget,
-    )?;
-    // No stats handle: this plan-phase catalog read is not a transfer reader,
-    // so its fetch waits must not land in either transfer source-wait counter.
-    let mut reader = zip_entry_reader(store, plan.clone(), None)?;
-    // Reserve the declared size up front. The read loop below refuses to append past
-    // `plan.size`, which is that same declared size, so the buffer can never outgrow this
-    // capacity and geometric reallocation cannot overshoot what was just charged.
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(usize::try_from(stored.uncompressed_size()).map_err(|_| {
-            anyhow!("embedded source catalog size does not fit this platform's address space")
-        })?)
-        .map_err(|_| anyhow!("embedded source catalog buffer could not be allocated"))?;
-    let mut crc32 = Crc32Hasher::new();
-    let mut total_bytes = 0_u64;
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .await
+    // Fast path: when `.shin/catalog.v1.json` is written near the ZIP tail (or the
+    // archive fits inside the initial 512 KiB suffix-range GET), decode and authenticate
+    // it synchronously from the already-resident bytes with zero additional S3 GETs.
+    let catalog = if let Some(preloaded_span) = read_preloaded_span(
+        preloaded,
+        plan.source_offset,
+        plan.source_span_end_exclusive,
+    ) {
+        let (decoded, _) = decode_preloaded_zip_entry_sync(&preloaded_span, &plan)
             .context("embedded source catalog could not be read")?;
-        if read == 0 {
-            break;
-        }
-        let next_bytes = total_bytes.saturating_add(read as u64);
-        if next_bytes > EMBEDDED_CATALOG_MAX_BYTES {
+        if (decoded.len() as u64) > EMBEDDED_CATALOG_MAX_BYTES {
             return Err(anyhow!("embedded source catalog exceeds its size limit"));
         }
-        validate_zip_entry_size_not_exceeded(&plan, next_bytes)?;
-        crc32.update(&buffer[..read]);
-        bytes.extend_from_slice(&buffer[..read]);
-        total_bytes = next_bytes;
-    }
-    validate_zip_entry_output(&plan, total_bytes, crc32.finalize())?;
-    let catalog = authenticate_catalog_bytes(&bytes, expected_sha256)?;
-    stats.add_plan_catalog_micros(crate::util::duration_micros(started_catalog.elapsed()));
-    // The raw buffer and the decoded catalog are simultaneously resident only across the
-    // parse above; releasing the raw half here keeps the peak at that parse rather than
-    // letting it grow again while the manifest map is built.
-    drop(bytes);
-    // planValidation (catalog-to-ZIP half): cross-validating the authenticated
-    // catalog against the archive's entries.
+        let catalog = authenticate_catalog_bytes(&decoded, expected_sha256)?;
+        stats.add_plan_catalog_micros(crate::util::duration_micros(started_catalog.elapsed()));
+        catalog
+    } else {
+        if !source_budget.can_reserve_additional(catalog_source_block_bytes(request, &plan)) {
+            return Err(catalog_budget_error(
+                "no room remains for the source block that reads it".to_string(),
+            ));
+        }
+
+        let store = SourceBlockStore::new(
+            source.clone(),
+            std::slice::from_ref(&plan),
+            SourceBlockOptions {
+                block_bytes: request.runtime.source_block_bytes,
+                merge_gap_bytes: request.runtime.source_block_merge_gap_bytes,
+                get_concurrency: request.runtime.source_get_concurrency,
+                window_bytes: source_window_bytes_for_archive(&request.runtime, source.len(), 1),
+            },
+            source_budget,
+        )?;
+        let mut reader = zip_entry_reader(store, plan.clone(), None)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(usize::try_from(stored.uncompressed_size).map_err(|_| {
+                anyhow!("embedded source catalog size does not fit this platform's address space")
+            })?)
+            .map_err(|_| anyhow!("embedded source catalog buffer could not be allocated"))?;
+        let mut crc32 = Crc32Hasher::new();
+        let mut total_bytes = 0_u64;
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .await
+                .context("embedded source catalog could not be read")?;
+            if read == 0 {
+                break;
+            }
+            let next_bytes = total_bytes.saturating_add(read as u64);
+            if next_bytes > EMBEDDED_CATALOG_MAX_BYTES {
+                return Err(anyhow!("embedded source catalog exceeds its size limit"));
+            }
+            validate_zip_entry_size_not_exceeded(&plan, next_bytes)?;
+            crc32.update(&buffer[..read]);
+            bytes.extend_from_slice(&buffer[..read]);
+            total_bytes = next_bytes;
+        }
+        validate_zip_entry_output(&plan, total_bytes, crc32.finalize())?;
+        let catalog = authenticate_catalog_bytes(&bytes, expected_sha256)?;
+        stats.add_plan_catalog_micros(crate::util::duration_micros(started_catalog.elapsed()));
+        drop(bytes);
+        catalog
+    };
+
     let started_catalog_validation = std::time::Instant::now();
     let manifest = validate_catalog_entries(catalog, entries, request.archive_expansion);
     stats.add_plan_validation_micros(crate::util::duration_micros(
         started_catalog_validation.elapsed(),
     ));
-    // The surviving map is charged to the central directory's per-entry metadata
-    // estimate, so the catalog reservation ends with the transient buffers.
     drop(catalog_permit);
     manifest
 }
@@ -826,7 +800,9 @@ fn catalog_budget_error(detail: String) -> anyhow::Error {
     )
 }
 
-fn authenticated_catalog_entry(entries: &[StoredZipEntry]) -> Result<&StoredZipEntry> {
+fn authenticated_catalog_entry(
+    entries: &[CentralDirectoryEntry],
+) -> Result<&CentralDirectoryEntry> {
     let mut catalogs = Vec::new();
     let mut reserved_v2_count = 0_usize;
     for stored in entries {
@@ -850,7 +826,7 @@ fn authenticated_catalog_entry(entries: &[StoredZipEntry]) -> Result<&StoredZipE
 }
 
 fn authenticate_catalog_bytes(bytes: &[u8], expected_sha256: &[u8; 32]) -> Result<EmbeddedCatalog> {
-    let actual_sha256 = Sha256::digest(bytes);
+    let actual_sha256 = sha256_bytes(bytes);
     if actual_sha256.as_slice() != expected_sha256 {
         return Err(anyhow!(
             "embedded source catalog digest does not match its binding"
@@ -863,7 +839,7 @@ fn authenticate_catalog_bytes(bytes: &[u8], expected_sha256: &[u8; 32]) -> Resul
 
 fn validate_catalog_entries(
     catalog: EmbeddedCatalog,
-    zip_entries: &[StoredZipEntry],
+    zip_entries: &[CentralDirectoryEntry],
     limits: ArchiveExpansionLimits,
 ) -> Result<HashMap<String, TrustedEntryIntegrity>> {
     if catalog.version != EMBEDDED_CATALOG_VERSION {
@@ -914,7 +890,7 @@ fn validate_catalog_entries(
         }
         validate_stored_file_entry(stored, &path, limits)?;
         if files
-            .insert(path.into_owned(), stored.uncompressed_size())
+            .insert(path.into_owned(), stored.uncompressed_size)
             .is_some()
         {
             return Err(anyhow!(
@@ -958,11 +934,11 @@ fn is_lowercase_md5(value: &str) -> bool {
 fn zip_entry_plan(
     source_len: u64,
     source_index: usize,
-    stored: &StoredZipEntry,
+    stored: &CentralDirectoryEntry,
     relative_key: String,
     source_span_end_exclusive: u64,
 ) -> Result<ZipEntryPlan> {
-    let source_offset = stored.header_offset();
+    let source_offset = stored.header_offset;
     if source_offset >= source_len {
         return Err(anyhow!(
             "local file header offset {source_offset} for `{}` is outside source ZIP length {source_len}",
@@ -980,10 +956,10 @@ fn zip_entry_plan(
         source_index,
         relative_key: relative_key.clone(),
         destination_key: relative_key,
-        size: stored.uncompressed_size(),
-        compressed_size: stored.compressed_size(),
-        compression_code: u16::from(stored.compression()),
-        crc32: stored.crc32(),
+        size: stored.uncompressed_size,
+        compressed_size: stored.compressed_size,
+        compression_code: stored.compression_code,
+        crc32: stored.crc32,
         trusted_integrity: None,
         source_offset,
         source_span_end_exclusive,
@@ -992,11 +968,8 @@ fn zip_entry_plan(
 
 /// Borrows out of `stored` when the entry path is already canonical, so the callers that
 /// only compare or look the path up never allocate.
-fn stored_zip_file_path(stored: &StoredZipEntry) -> Result<Option<Cow<'_, str>>> {
-    let raw_path = stored
-        .filename()
-        .as_str()
-        .map_err(|err| anyhow!("invalid UTF-8 ZIP entry path: {err}"))?;
+fn stored_zip_file_path(stored: &CentralDirectoryEntry) -> Result<Option<Cow<'_, str>>> {
+    let raw_path = stored.filename.as_str();
     if raw_path.ends_with('/') {
         if raw_path
             .split(['/', '\\'])
@@ -1011,15 +984,31 @@ fn stored_zip_file_path(stored: &StoredZipEntry) -> Result<Option<Cow<'_, str>>>
 }
 
 fn validate_stored_file_entry(
-    stored: &StoredZipEntry,
+    stored: &CentralDirectoryEntry,
     path: &str,
     limits: ArchiveExpansionLimits,
 ) -> Result<()> {
-    match stored.compression() {
-        Compression::Stored | Compression::Deflate => {}
+    if stored.is_unix_symlink_or_special() {
+        return Err(anyhow!(
+            "ZIP entry `{}` is a Unix symlink or special file, which is not supported",
+            sanitize_diagnostic(path, MAX_DIAGNOSTIC_VALUE_BYTES)
+        ));
+    }
+    match stored.compression_code {
+        0 => {
+            if stored.compressed_size != stored.uncompressed_size {
+                return Err(anyhow!(
+                    "stored ZIP entry `{}` declares mismatched compressed ({}) and uncompressed ({}) sizes",
+                    sanitize_diagnostic(path, MAX_DIAGNOSTIC_VALUE_BYTES),
+                    stored.compressed_size,
+                    stored.uncompressed_size
+                ));
+            }
+        }
+        8 => {}
         other => {
             return Err(anyhow!(
-                "unsupported compression method {other:?} for `{}`",
+                "unsupported compression method {other} for `{}`",
                 sanitize_diagnostic(path, MAX_DIAGNOSTIC_VALUE_BYTES)
             ));
         }
@@ -1027,8 +1016,8 @@ fn validate_stored_file_entry(
 
     validate_archive_expansion(
         path,
-        stored.uncompressed_size(),
-        stored.compressed_size(),
+        stored.uncompressed_size,
+        stored.compressed_size,
         limits,
     )
 }
@@ -1127,7 +1116,7 @@ pub(super) fn validate_deployment_preflight(
 /// Validates directory-level invariants and returns the sorted local header offsets
 /// that entry source spans are derived from.
 fn validate_archive_directory(
-    entries: &[StoredZipEntry],
+    entries: &[CentralDirectoryEntry],
     source_len: u64,
     central_directory_start: u64,
 ) -> Result<Vec<u64>> {
@@ -1139,9 +1128,8 @@ fn validate_archive_directory(
     let mut totals = (0_u64, 0_u64);
 
     for stored in entries {
-        totals =
-            checked_archive_totals(totals, stored.compressed_size(), stored.uncompressed_size())?;
-        if stored.header_offset() >= central_directory_start {
+        totals = checked_archive_totals(totals, stored.compressed_size, stored.uncompressed_size)?;
+        if stored.header_offset >= central_directory_start {
             return Err(anyhow!(
                 "source ZIP central directory references a local header inside the directory"
             ));
@@ -1150,7 +1138,7 @@ fn validate_archive_directory(
 
     let mut source_offsets = entries
         .iter()
-        .map(StoredZipEntry::header_offset)
+        .map(|entry| entry.header_offset)
         .collect::<Vec<_>>();
     source_offsets.sort_unstable();
     ensure_unique_source_offsets(&source_offsets)?;
@@ -1217,15 +1205,14 @@ mod tests {
     use std::io::{Cursor, Write};
     use std::sync::{Arc, Mutex};
 
-    use async_zip::base::read::seek::ZipFileReader;
-    use aws_sdk_s3::primitives::SdkBody;
-    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
     use http::{Request, Response};
-    use sha2::{Digest, Sha256};
     use tracing_subscriber::fmt::MakeWriter;
     use tracing_subscriber::layer::SubscriberExt;
     use zip::CompressionMethod;
     use zip::write::{SimpleFileOptions, ZipWriter};
+
+    use crate::aws::{HttpBody, ReplayEvent, StaticReplayClient, sha256_bytes};
+    use crate::s3::archive::directory::parse_zip_directory_from_slice;
 
     use super::{
         CATALOG_ALLOCATION_FACTOR, EMBEDDED_CATALOG_MAX_BYTES, EMBEDDED_CATALOG_PATH,
@@ -1611,9 +1598,8 @@ mod tests {
                 false,
                 compression,
             );
-            let reader = ZipFileReader::with_tokio(Cursor::new(bytes)).await.unwrap();
-            let zip = reader.file().clone();
-            let stored = &zip.entries()[0];
+            let entries = parse_zip_directory_from_slice(&bytes).unwrap();
+            let stored = &entries[0];
             let exact_limits = ArchiveExpansionLimits {
                 max_uncompressed_entry_bytes: contents.len() as u64,
                 max_compression_ratio: 10_000,
@@ -1957,7 +1943,7 @@ mod tests {
     #[test]
     fn catalog_bytes_require_the_bound_sha256_and_strict_json() {
         let bytes = br#"{"version":1,"entries":[]}"#;
-        let expected: [u8; 32] = Sha256::digest(bytes).into();
+        let expected = sha256_bytes(bytes);
 
         let catalog = authenticate_catalog_bytes(bytes, &expected).expect("authenticated catalog");
         assert_eq!(catalog.version, 1);
@@ -1967,13 +1953,13 @@ mod tests {
         assert!(!error.to_string().contains(&hex_string(&wrong)));
 
         let unknown = br#"{"version":1,"entries":[],"secret":"do-not-log"}"#;
-        let unknown_digest: [u8; 32] = Sha256::digest(unknown).into();
+        let unknown_digest = sha256_bytes(unknown);
         let error = authenticate_catalog_bytes(unknown, &unknown_digest)
             .expect_err("unknown fields must fail");
         assert!(!error.to_string().contains("do-not-log"));
 
         let unknown_entry = br#"{"version":1,"entries":[{"path":"index","size":1,"md5":"00000000000000000000000000000000","extra":"do-not-log"}]}"#;
-        let unknown_entry_digest: [u8; 32] = Sha256::digest(unknown_entry).into();
+        let unknown_entry_digest = sha256_bytes(unknown_entry);
         let error = authenticate_catalog_bytes(unknown_entry, &unknown_entry_digest)
             .expect_err("unknown entry fields must fail");
         assert!(!error.to_string().contains("do-not-log"));
@@ -2000,12 +1986,8 @@ mod tests {
             (vec![(".shin/catalog.v1.json", b"one" as &[u8])], true),
         ] {
             let bytes = zip_bytes_from_entries(&entries, false);
-            let reader = ZipFileReader::with_tokio(Cursor::new(bytes)).await.unwrap();
-            let zip = reader.file().clone();
-            assert_eq!(
-                authenticated_catalog_entry(zip.entries()).is_ok(),
-                should_succeed
-            );
+            let parsed = parse_zip_directory_from_slice(&bytes).unwrap();
+            assert_eq!(authenticated_catalog_entry(&parsed).is_ok(), should_succeed);
         }
     }
 
@@ -2018,8 +2000,7 @@ mod tests {
             ],
             false,
         );
-        let reader = ZipFileReader::with_tokio(Cursor::new(bytes)).await.unwrap();
-        let zip = reader.file().clone();
+        let parsed = parse_zip_directory_from_slice(&bytes).unwrap();
         let valid = || EmbeddedCatalog {
             version: 1,
             entries: vec![EmbeddedCatalogEntry {
@@ -2029,36 +2010,30 @@ mod tests {
             }],
         };
 
-        let mapped = validate_catalog_entries(valid(), zip.entries(), archive_expansion_limits())
+        let mapped = validate_catalog_entries(valid(), &parsed, archive_expansion_limits())
             .expect("valid mapping");
         assert_eq!(mapped["index.html"].size, 5);
 
         let mut wrong_version = valid();
         wrong_version.version = 2;
         assert!(
-            validate_catalog_entries(wrong_version, zip.entries(), archive_expansion_limits())
-                .is_err()
+            validate_catalog_entries(wrong_version, &parsed, archive_expansion_limits()).is_err()
         );
 
         let mut wrong_size = valid();
         wrong_size.entries[0].size = 6;
-        assert!(
-            validate_catalog_entries(wrong_size, zip.entries(), archive_expansion_limits())
-                .is_err()
-        );
+        assert!(validate_catalog_entries(wrong_size, &parsed, archive_expansion_limits()).is_err());
 
         let mut malformed_md5 = valid();
         malformed_md5.entries[0].md5 = "ABCDEF".repeat(5) + "AB";
         assert!(
-            validate_catalog_entries(malformed_md5, zip.entries(), archive_expansion_limits())
-                .is_err()
+            validate_catalog_entries(malformed_md5, &parsed, archive_expansion_limits()).is_err()
         );
 
         let mut non_canonical = valid();
         non_canonical.entries[0].path = "nested/../index.html".to_string();
         assert!(
-            validate_catalog_entries(non_canonical, zip.entries(), archive_expansion_limits())
-                .is_err()
+            validate_catalog_entries(non_canonical, &parsed, archive_expansion_limits()).is_err()
         );
 
         let mut duplicate = valid();
@@ -2067,9 +2042,7 @@ mod tests {
             size: 5,
             md5: "6a992d5529f459a44fee58c733255e86".to_string(),
         });
-        assert!(
-            validate_catalog_entries(duplicate, zip.entries(), archive_expansion_limits()).is_err()
-        );
+        assert!(validate_catalog_entries(duplicate, &parsed, archive_expansion_limits()).is_err());
 
         let mut extra = valid();
         extra.entries.push(EmbeddedCatalogEntry {
@@ -2077,17 +2050,13 @@ mod tests {
             size: 5,
             md5: "6a992d5529f459a44fee58c733255e86".to_string(),
         });
-        assert!(
-            validate_catalog_entries(extra, zip.entries(), archive_expansion_limits()).is_err()
-        );
+        assert!(validate_catalog_entries(extra, &parsed, archive_expansion_limits()).is_err());
 
         let missing = EmbeddedCatalog {
             version: 1,
             entries: Vec::new(),
         };
-        assert!(
-            validate_catalog_entries(missing, zip.entries(), archive_expansion_limits()).is_err()
-        );
+        assert!(validate_catalog_entries(missing, &parsed, archive_expansion_limits()).is_err());
     }
 
     #[tokio::test]
@@ -2099,8 +2068,7 @@ mod tests {
             ],
             false,
         );
-        let reader = ZipFileReader::with_tokio(Cursor::new(bytes)).await.unwrap();
-        let zip = reader.file().clone();
+        let parsed = parse_zip_directory_from_slice(&bytes).unwrap();
         let catalog = EmbeddedCatalog {
             version: 1,
             entries: vec![EmbeddedCatalogEntry {
@@ -2112,7 +2080,7 @@ mod tests {
 
         let error = validate_catalog_entries(
             catalog,
-            zip.entries(),
+            &parsed,
             ArchiveExpansionLimits {
                 max_uncompressed_entry_bytes: 4,
                 max_compression_ratio: 100,
@@ -2132,8 +2100,7 @@ mod tests {
             ],
             true,
         );
-        let reader = ZipFileReader::with_tokio(Cursor::new(bytes)).await.unwrap();
-        let zip = reader.file().clone();
+        let parsed = parse_zip_directory_from_slice(&bytes).unwrap();
         let catalog = EmbeddedCatalog {
             version: 1,
             entries: vec![EmbeddedCatalogEntry {
@@ -2143,7 +2110,7 @@ mod tests {
             }],
         };
 
-        validate_catalog_entries(catalog, zip.entries(), archive_expansion_limits())
+        validate_catalog_entries(catalog, &parsed, archive_expansion_limits())
             .expect("ZIP64 mapping should validate");
     }
 
@@ -2157,8 +2124,7 @@ mod tests {
             ],
             false,
         );
-        let reader = ZipFileReader::with_tokio(Cursor::new(bytes)).await.unwrap();
-        let zip = reader.file().clone();
+        let parsed = parse_zip_directory_from_slice(&bytes).unwrap();
         let catalog = EmbeddedCatalog {
             version: 1,
             entries: vec![EmbeddedCatalogEntry {
@@ -2168,9 +2134,7 @@ mod tests {
             }],
         };
 
-        assert!(
-            validate_catalog_entries(catalog, zip.entries(), archive_expansion_limits()).is_err()
-        );
+        assert!(validate_catalog_entries(catalog, &parsed, archive_expansion_limits()).is_err());
     }
 
     fn copy_request() -> DeploymentRequest {
@@ -2241,7 +2205,7 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["assets/app.js", "index.html"]);
 
-        let reader = ZipFileReader::with_tokio(Cursor::new(zip)).await.unwrap();
+        let parsed = parse_zip_directory_from_slice(&zip).unwrap();
         let catalog = EmbeddedCatalog {
             version: 1,
             entries: [("index.html", 4), ("assets/app.js", 3)]
@@ -2253,9 +2217,8 @@ mod tests {
                 })
                 .collect(),
         };
-        let files =
-            validate_catalog_entries(catalog, reader.file().entries(), archive_expansion_limits())
-                .expect("directory entries are absent from the catalog mapping");
+        let files = validate_catalog_entries(catalog, &parsed, archive_expansion_limits())
+            .expect("directory entries are absent from the catalog mapping");
         assert_eq!(files.len(), 2);
         assert!(files.contains_key("index.html"));
         assert!(files.contains_key("assets/app.js"));
@@ -2265,10 +2228,8 @@ mod tests {
     async fn root_directory_spellings_are_skipped_but_traversal_and_empty_files_are_rejected() {
         for directory in ["/", ".//"] {
             let zip = zip_bytes_from_entries(&[(directory, b""), ("index.html", b"home")], false);
-            let reader = ZipFileReader::with_tokio(Cursor::new(zip)).await.unwrap();
-            let paths = reader
-                .file()
-                .entries()
+            let parsed = parse_zip_directory_from_slice(&zip).unwrap();
+            let paths = parsed
                 .iter()
                 .map(super::stored_zip_file_path)
                 .collect::<anyhow::Result<Vec<_>>>()
@@ -2279,8 +2240,8 @@ mod tests {
 
         for invalid in ["../", "."] {
             let zip = zip_bytes_from_entries(&[(invalid, b"")], false);
-            let reader = ZipFileReader::with_tokio(Cursor::new(zip)).await.unwrap();
-            let error = super::stored_zip_file_path(&reader.file().entries()[0])
+            let parsed = parse_zip_directory_from_slice(&zip).unwrap();
+            let error = super::stored_zip_file_path(&parsed[0])
                 .expect_err("traversal directory or empty file must be rejected");
             assert!(
                 error.to_string().contains(if invalid == "../" {
@@ -2383,10 +2344,9 @@ mod tests {
     async fn planning_rejects_zip_entries_sharing_a_local_header_offset() {
         let (bytes, central_directory_start) = zip_bytes_with_shared_header_offset();
         let source_len = bytes.len() as u64;
-        let reader = ZipFileReader::with_tokio(Cursor::new(bytes)).await.unwrap();
-        let zip = reader.file().clone();
+        let parsed = parse_zip_directory_from_slice(&bytes).unwrap();
 
-        let error = validate_archive_directory(zip.entries(), source_len, central_directory_start)
+        let error = validate_archive_directory(&parsed, source_len, central_directory_start)
             .expect_err("entries sharing a local header offset must fail closed");
         assert!(
             error
@@ -2409,19 +2369,16 @@ mod tests {
         );
         let source_len = bytes.len() as u64;
         let central_directory_start = central_directory_start_of(&bytes);
-        let reader = ZipFileReader::with_tokio(Cursor::new(bytes)).await.unwrap();
-        let zip = reader.file().clone();
+        let parsed = parse_zip_directory_from_slice(&bytes).unwrap();
 
-        let mut expected = zip
-            .entries()
+        let mut expected = parsed
             .iter()
-            .map(|entry| entry.header_offset())
+            .map(|entry| entry.header_offset)
             .collect::<Vec<_>>();
         expected.sort_unstable();
 
-        let offsets =
-            validate_archive_directory(zip.entries(), source_len, central_directory_start)
-                .expect("a well-formed archive must validate");
+        let offsets = validate_archive_directory(&parsed, source_len, central_directory_start)
+            .expect("a well-formed archive must validate");
         assert_eq!(offsets, expected);
         assert!(
             offsets[1] < central_directory_start,
@@ -2464,42 +2421,15 @@ mod tests {
         for trusted in [false, true] {
             let catalog_json = trusted.then(|| synthetic_catalog_json(ENTRY_COUNT));
             let zip = synthetic_planning_zip(ENTRY_COUNT, catalog_json.as_deref());
-            let sha256 = catalog_json
-                .as_deref()
-                .map(|bytes| Sha256::digest(bytes).into());
+            let sha256 = catalog_json.as_deref().map(sha256_bytes);
             let mut request = copy_request();
             request.extract = true;
             request.source_catalogs =
                 vec![sha256.map(|digest| TrustedSourceCatalog { sha256: digest })];
 
-            // The archive fits the metadata suffix read, so planning issues no other
-            // directory GET.
-            let mut events = vec![replay_whole_zip_event(&zip)];
-            if trusted {
-                // The catalog object is fetched through its own source block,
-                // so an authenticated run issues one extra ranged GET. The
-                // block runs from the catalog's local header offset to the
-                // central directory, not from byte zero.
-                let archive_reader = ZipFileReader::with_tokio(Cursor::new(zip.clone()))
-                    .await
-                    .unwrap();
-                let catalog_entry = archive_reader
-                    .file()
-                    .entries()
-                    .iter()
-                    .find(|entry| {
-                        super::stored_zip_file_path(entry).unwrap().as_deref()
-                            == Some(EMBEDDED_CATALOG_PATH)
-                    })
-                    .expect("the synthetic archive carries its embedded catalog");
-                let catalog_offset = catalog_entry.header_offset();
-                let central_directory_start = central_directory_start_of(&zip);
-                events.push(replay_zip_slice_event(
-                    &zip,
-                    catalog_offset,
-                    central_directory_start,
-                ));
-            }
+            // The archive (including the embedded catalog at its tail) fits in the
+            // single suffix-range metadata read, so planning issues only 1 GET!
+            let events = vec![replay_whole_zip_event(&zip)];
             let state = crate::state::test_app_state_with_replay(StaticReplayClient::new(events));
             let stats = Arc::new(DeploymentStats::default());
             let budget = SourceByteBudget::new(256 * 1024 * 1024, Arc::clone(&stats), false)
@@ -2638,11 +2568,11 @@ mod tests {
                 Request::builder()
                     .method("HEAD")
                     .uri("https://s3.test/source-bucket/assets/archive.zip")
-                    .body(SdkBody::empty())
+                    .body(HttpBody::empty())
                     .unwrap(),
                 Response::builder()
                     .status(500)
-                    .body(SdkBody::empty())
+                    .body(HttpBody::empty())
                     .unwrap(),
             ),
         ]));
@@ -2829,13 +2759,13 @@ mod tests {
             Request::builder()
                 .method("HEAD")
                 .uri("https://s3.test/source/source.zip")
-                .body(SdkBody::empty())
+                .body(HttpBody::empty())
                 .unwrap(),
             Response::builder()
                 .status(200)
                 .header("content-length", len.to_string())
                 .header("etag", "\"test-etag\"")
-                .body(SdkBody::empty())
+                .body(HttpBody::empty())
                 .unwrap(),
         )
     }
@@ -2845,34 +2775,14 @@ mod tests {
         ReplayEvent::new(
             Request::builder()
                 .uri("https://s3.test/source/source.zip")
-                .body(SdkBody::empty())
+                .body(HttpBody::empty())
                 .unwrap(),
             Response::builder()
                 .status(206)
                 .header("content-length", zip.len())
                 .header("content-range", format!("bytes 0-{}/{}", len - 1, len))
                 .header("etag", "\"test-etag\"")
-                .body(SdkBody::from(zip.to_vec()))
-                .unwrap(),
-        )
-    }
-
-    fn replay_zip_slice_event(zip: &[u8], start: u64, end_exclusive: u64) -> ReplayEvent {
-        let len = zip.len() as u64;
-        let bytes = &zip[start as usize..end_exclusive as usize];
-        ReplayEvent::new(
-            Request::builder()
-                .uri("https://s3.test/source/source.zip")
-                .body(SdkBody::empty())
-                .unwrap(),
-            Response::builder()
-                .status(206)
-                .header("content-length", bytes.len())
-                .header(
-                    "content-range",
-                    format!("bytes {start}-{}/{len}", end_exclusive - 1),
-                )
-                .body(SdkBody::from(bytes.to_vec()))
+                .body(HttpBody::from(zip.to_vec()))
                 .unwrap(),
         )
     }

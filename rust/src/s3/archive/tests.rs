@@ -1,14 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::future::pending;
-use std::io::{self, SeekFrom, Write};
+use std::io::Write;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aws_sdk_s3::primitives::SdkBody;
-use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
@@ -16,7 +14,7 @@ use futures_util::task::AtomicWaker;
 use http::{Request, Response};
 use http_body::{Body as _, Frame, SizeHint};
 use proptest::prelude::*;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use zip::write::{SimpleFileOptions, ZipWriter};
@@ -28,17 +26,19 @@ use super::block_store::{
 };
 use super::budget::{SourceBudgetWaitGuard, SourceByteBudget};
 use super::diagnostics::SourceDiagnostics;
-use super::directory::prepare_zip_directory_reader;
+use super::directory::{parse_zip_directory_from_slice, prepare_zip_directory};
 use super::entry::{
     BodyFrame, LOCAL_FILE_HEADER_LEN, MarkerBodyContext, UploadBodyState,
     forward_replaced_body_chunks, marker_zip_entry_body, open_entry_data_reader,
     plan_marker_zip_entry_spooled, send_marker_zip_entry_chunks, send_zip_entry_chunks,
     zip_entry_body, zip_entry_reader,
 };
-use super::range_reader::S3RangeReader;
 use super::{
     SourceClient, SourceTail, prepare_source_zip, range_get_request_error,
     source_get_retry_cap_millis, source_get_retry_delay,
+};
+use crate::aws::{
+    AwsConfig, AwsError, HttpBody, HttpClient, ReplayEvent, S3Client, StaticReplayClient,
 };
 use crate::deployment::TrustedEntryIntegrity;
 use crate::diagnostics::DeploymentStats;
@@ -136,13 +136,9 @@ async fn external_zip_local_extra_fields_stream_with_directory_bounds() {
             .windows(4)
             .position(|window| window == b"PK\x01\x02")
             .expect("central directory signature") as u64;
-        let reader = async_zip::base::read::seek::ZipFileReader::with_tokio(std::io::Cursor::new(
-            bytes.clone(),
-        ))
-        .await
-        .expect("fixture central directory");
-        let stored = &reader.file().entries()[0];
-        let source_offset = stored.header_offset();
+        let entries = parse_zip_directory_from_slice(&bytes).expect("fixture central directory");
+        let stored = &entries[0];
+        let source_offset = stored.header_offset;
         let local_extra_offset = usize::try_from(source_offset).unwrap() + 28;
         let central_extra_offset = usize::try_from(central_directory_start).unwrap() + 30;
         assert_eq!(
@@ -155,12 +151,12 @@ async fn external_zip_local_extra_fields_stream_with_directory_bounds() {
         );
 
         let plan = ZipEntryPlan {
-            compressed_size: stored.compressed_size(),
-            compression_code: u16::from(stored.compression()),
-            crc32: stored.crc32(),
+            compressed_size: stored.compressed_size,
+            compression_code: stored.compression_code,
+            crc32: stored.crc32,
             ..ZipEntryPlan::for_test(
                 "index.html",
-                stored.uncompressed_size(),
+                stored.uncompressed_size,
                 source_offset,
                 central_directory_start,
             )
@@ -184,7 +180,7 @@ async fn directory_preflight_reads_nothing_beyond_a_covering_source_tail() {
         let budget = SourceByteBudget::new(64 * 1024 * 1024, Arc::clone(&stats), false)
             .expect("valid test source budget");
 
-        let prepared = prepare_zip_directory_reader(
+        let prepared = prepare_zip_directory(
             source,
             8 * 1024 * 1024,
             budget,
@@ -197,129 +193,16 @@ async fn directory_preflight_reads_nothing_beyond_a_covering_source_tail() {
         .await
         .expect("directory preflight");
         let planning_permit = prepared._planning_permit;
-        let reader = async_zip::base::read::seek::ZipFileReader::with_tokio(prepared.reader)
-            .await
-            .expect("preloaded parser");
 
-        assert_eq!(reader.file().entries().len(), 1);
+        assert_eq!(prepared.entries.len(), 1);
         assert_eq!(replay.actual_requests().count(), 0);
         let (_, current, high_water) = stats.source_global_memory_for_test();
         assert!(current > bytes.len() as u64);
         assert_eq!(current, high_water);
 
-        drop(reader);
         drop(planning_permit);
         assert_eq!(stats.source_global_memory_for_test().1, 0);
     }
-}
-
-#[tokio::test]
-async fn range_reader_consumes_preload_then_fetches_across_blocks_and_stops_at_eof() {
-    let replay = StaticReplayClient::new(vec![
-        get_range_success_bytes(b"efgh".to_vec(), 4, 10),
-        get_range_success_bytes(b"ij".to_vec(), 8, 10),
-    ]);
-    let source = replay_source_client(replay.clone(), 10);
-    let preloaded = BTreeMap::from([(0, Bytes::from_static(b"abcd"))]);
-    let mut reader = S3RangeReader::with_preloaded(source, 4, preloaded);
-    let mut output = Vec::new();
-
-    reader.read_to_end(&mut output).await.unwrap();
-
-    assert_eq!(output, b"abcdefghij");
-    let ranges = replay
-        .actual_requests()
-        .map(|request| {
-            request
-                .headers()
-                .get("range")
-                .expect("ranged GET header")
-                .to_string()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(ranges, ["bytes=4-7", "bytes=8-9"]);
-
-    let mut byte = [0_u8; 1];
-    assert_eq!(reader.read(&mut byte).await.unwrap(), 0);
-    assert_eq!(replay.actual_requests().count(), 2);
-}
-
-#[tokio::test]
-async fn range_reader_empty_read_before_eof_does_not_fetch_or_advance() {
-    let replay = StaticReplayClient::new(vec![get_range_success_bytes(b"abcd".to_vec(), 0, 4)]);
-    let source = replay_source_client(replay.clone(), 4);
-    let mut reader = S3RangeReader::with_preloaded(source, 4, BTreeMap::new());
-    let mut empty = [];
-
-    assert_eq!(reader.read(&mut empty).await.unwrap(), 0);
-    assert_eq!(replay.actual_requests().count(), 0);
-
-    let mut byte = [0_u8; 1];
-    assert_eq!(reader.read(&mut byte).await.unwrap(), 1);
-    assert_eq!(byte, [b'a']);
-    assert_eq!(replay.actual_requests().count(), 1);
-}
-
-#[tokio::test]
-async fn range_reader_supports_all_seek_origins_and_bounds() {
-    let replay = StaticReplayClient::new(vec![]);
-    let source = replay_source_client(replay.clone(), 10);
-    let preloaded = BTreeMap::from([(0, Bytes::from_static(b"abcdefghij"))]);
-    let mut reader = S3RangeReader::with_preloaded(source, 10, preloaded);
-
-    let error = reader
-        .seek(SeekFrom::Current(-1))
-        .await
-        .expect_err("seeking before zero must fail");
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-
-    assert_eq!(reader.seek(SeekFrom::Start(3)).await.unwrap(), 3);
-    let mut byte = [0_u8; 1];
-    reader.read_exact(&mut byte).await.unwrap();
-    assert_eq!(byte, [b'd']);
-
-    assert_eq!(reader.seek(SeekFrom::Current(2)).await.unwrap(), 6);
-    reader.read_exact(&mut byte).await.unwrap();
-    assert_eq!(byte, [b'g']);
-
-    assert_eq!(reader.seek(SeekFrom::End(-2)).await.unwrap(), 8);
-    let mut tail = Vec::new();
-    reader.read_to_end(&mut tail).await.unwrap();
-    assert_eq!(tail, b"ij");
-
-    assert_eq!(reader.seek(SeekFrom::End(2)).await.unwrap(), 12);
-    assert_eq!(reader.read(&mut byte).await.unwrap(), 0);
-    assert_eq!(replay.actual_requests().count(), 0);
-}
-
-#[tokio::test]
-async fn range_reader_seek_cancels_an_in_flight_fetch() {
-    let started = Arc::new(AtomicBool::new(false));
-    let dropped = Arc::new(AtomicBool::new(false));
-    let replay = StaticReplayClient::new(vec![
-        get_pending_range_event(4, 0, 8, Arc::clone(&started), Arc::clone(&dropped)),
-        get_range_success_bytes(b"efgh".to_vec(), 4, 8),
-    ]);
-    let source = replay_source_client(replay.clone(), 8);
-    let mut reader = S3RangeReader::with_preloaded(source, 4, BTreeMap::new());
-
-    {
-        let mut byte = [0_u8; 1];
-        let mut read = Box::pin(reader.read(&mut byte));
-        tokio::select! {
-            result = &mut read => panic!("pending ranged read completed unexpectedly: {result:?}"),
-            _ = wait_for_test_condition(|| started.load(Ordering::Acquire)) => {}
-        }
-    }
-    assert!(!dropped.load(Ordering::Acquire));
-
-    assert_eq!(reader.seek(SeekFrom::Start(4)).await.unwrap(), 4);
-    wait_for_test_condition(|| dropped.load(Ordering::Acquire)).await;
-
-    let mut output = Vec::new();
-    reader.read_to_end(&mut output).await.unwrap();
-    assert_eq!(output, b"efgh");
-    assert_eq!(replay.actual_requests().count(), 2);
 }
 
 #[tokio::test]
@@ -608,14 +491,9 @@ async fn zero_entry_archive_plans_no_entries_and_no_blocks() {
     let cursor = std::io::Cursor::new(Vec::new());
     let zip = ZipWriter::new(cursor).finish().unwrap().into_inner();
 
-    let reader =
-        async_zip::base::read::seek::ZipFileReader::with_tokio(std::io::Cursor::new(zip.clone()))
-            .await
-            .expect("an empty archive still has a readable central directory");
-    assert!(
-        reader.file().entries().is_empty(),
-        "fixture should contain no entries"
-    );
+    let entries = parse_zip_directory_from_slice(&zip)
+        .expect("an empty archive still has a readable central directory");
+    assert!(entries.is_empty(), "fixture should contain no entries");
 
     let blocks = plan_source_blocks(
         zip.len() as u64,
@@ -901,9 +779,9 @@ async fn marker_forward_reports_broken_pipe_from_the_trailing_partial_frame() {
         .expect_err("a dropped receiver must fail the forwarding side");
 
     let io_error = error
-        .downcast_ref::<io::Error>()
+        .downcast_ref::<std::io::Error>()
         .expect("marker forwarding must fail with an io::Error");
-    assert_eq!(io_error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(io_error.kind(), std::io::ErrorKind::BrokenPipe);
     assert_eq!(io_error.to_string(), "marker body receiver closed");
 }
 
@@ -1034,31 +912,34 @@ async fn marker_upload_stream_is_retryable_and_withholds_the_final_chunk_until_v
     let store = ready_store_for_plan_with_claims(&zip, &plan, 4);
     let body_state = Arc::new(UploadBodyState::default());
     let body_attempts = Arc::new(AtomicUsize::new(0));
-    let body = marker_zip_entry_body(
+    let marker_ctx = MarkerBodyContext {
+        replacements,
+        stats: Arc::new(DeploymentStats::default()),
+    };
+    let first_body = marker_zip_entry_body(
+        Arc::clone(&store),
+        plan.clone(),
+        output.len() as u64,
+        Arc::clone(&body_state),
+        Arc::clone(&body_attempts),
+        marker_ctx.clone(),
+        None,
+    );
+    let replay_body = marker_zip_entry_body(
         Arc::clone(&store),
         plan,
         output.len() as u64,
         Arc::clone(&body_state),
         body_attempts,
-        MarkerBodyContext {
-            replacements,
-            stats: Arc::new(DeploymentStats::default()),
-        },
+        marker_ctx,
         None,
     );
-    let sdk_body = body.into_inner();
-    let replay = sdk_body.try_clone().expect("retryable marker body");
 
-    let first = aws_sdk_s3::primitives::ByteStream::new(sdk_body)
-        .collect()
+    let first = first_body.collect_bytes().await.expect("first marker body");
+    let second = replay_body
+        .collect_bytes()
         .await
-        .expect("first marker body")
-        .into_bytes();
-    let second = aws_sdk_s3::primitives::ByteStream::new(replay)
-        .collect()
-        .await
-        .expect("replayed marker body")
-        .into_bytes();
+        .expect("replayed marker body");
 
     assert_eq!(first.as_ref(), output);
     assert_eq!(second.as_ref(), output);
@@ -1139,9 +1020,16 @@ async fn unpolled_retryable_body_clones_create_no_source_work() {
     let store = ready_store_for_plan(&zip, &plan);
     let body_state = Arc::new(UploadBodyState::default());
     let body_attempts = Arc::new(AtomicUsize::new(0));
-    let body = zip_entry_body(Arc::clone(&store), plan, 9, body_state, body_attempts, None);
-    let sdk_body = body.into_inner();
-    let unpolled_clone = sdk_body.try_clone().expect("retryable body clone");
+    let first_body = zip_entry_body(
+        Arc::clone(&store),
+        plan.clone(),
+        9,
+        Arc::clone(&body_state),
+        Arc::clone(&body_attempts),
+        None,
+    );
+    let unpolled_clone =
+        zip_entry_body(Arc::clone(&store), plan, 9, body_state, body_attempts, None);
 
     let before = store.source.diagnostics.snapshot();
     assert_eq!(before.body_attempts, 0);
@@ -1150,11 +1038,7 @@ async fn unpolled_retryable_body_clones_create_no_source_work() {
     assert_eq!(before.active_readers_high_water, 0);
     drop(unpolled_clone);
 
-    let bytes = aws_sdk_s3::primitives::ByteStream::new(sdk_body)
-        .collect()
-        .await
-        .expect("polled body")
-        .into_bytes();
+    let bytes = first_body.collect_bytes().await.expect("polled body");
     assert_eq!(bytes.as_ref(), b"lazy body");
     let after = store.source.diagnostics.snapshot();
     assert_eq!(after.body_attempts, 1);
@@ -1169,22 +1053,25 @@ async fn unpolled_retryable_clone_does_not_overwrite_consumed_attempt_state() {
     let plan = zip_plan_from_archive(&zip, "snapshot.txt");
     let store = ready_store_for_plan(&zip, &plan);
     let body_state = Arc::new(UploadBodyState::new(true));
-    let body = zip_entry_body(
+    let body_attempts = Arc::new(AtomicUsize::new(0));
+    let first_body = zip_entry_body(
+        Arc::clone(&store),
+        plan.clone(),
+        b"snapshot body".len() as u64,
+        Arc::clone(&body_state),
+        Arc::clone(&body_attempts),
+        None,
+    );
+    let unpolled_clone = zip_entry_body(
         Arc::clone(&store),
         plan,
         b"snapshot body".len() as u64,
         Arc::clone(&body_state),
-        Arc::new(AtomicUsize::new(0)),
+        body_attempts,
         None,
     );
-    let sdk_body = body.into_inner();
-    let unpolled_clone = sdk_body.try_clone().expect("retryable body clone");
 
-    let bytes = aws_sdk_s3::primitives::ByteStream::new(sdk_body)
-        .collect()
-        .await
-        .expect("consumed body")
-        .into_bytes();
+    let bytes = first_body.collect_bytes().await.expect("consumed body");
     assert_eq!(bytes.as_ref(), b"snapshot body");
     wait_for_test_condition(|| {
         body_state
@@ -1251,8 +1138,7 @@ async fn abandoned_polled_upload_body_releases_claims_without_retry() {
         Arc::clone(&body_state),
         Arc::new(AtomicUsize::new(0)),
         None,
-    )
-    .into_inner();
+    );
 
     let mut context = Context::from_waker(std::task::Waker::noop());
     assert!(Pin::new(&mut body).poll_frame(&mut context).is_pending());
@@ -1363,8 +1249,7 @@ async fn abandoned_polled_upload_body_captures_detailed_state_before_abort() {
         Arc::clone(&body_state),
         Arc::new(AtomicUsize::new(0)),
         None,
-    )
-    .into_inner();
+    );
 
     let mut context = Context::from_waker(std::task::Waker::noop());
     assert!(Pin::new(&mut body).poll_frame(&mut context).is_pending());
@@ -1438,8 +1323,7 @@ async fn completed_upload_body_reports_end_before_terminal_poll() {
         Arc::new(UploadBodyState::default()),
         Arc::new(AtomicUsize::new(0)),
         None,
-    )
-    .into_inner();
+    );
 
     assert!(!body.is_end_stream());
     assert_eq!(body.size_hint().exact(), Some(expected.len() as u64));
@@ -1481,8 +1365,7 @@ async fn empty_upload_body_completes_on_terminal_poll() {
         Arc::new(UploadBodyState::default()),
         Arc::new(AtomicUsize::new(0)),
         None,
-    )
-    .into_inner();
+    );
 
     assert!(!body.is_end_stream());
     assert_eq!(body.size_hint().exact(), Some(0));
@@ -1529,16 +1412,24 @@ async fn dropped_upload_body_cancels_global_capacity_wait_and_replays() {
         Arc::clone(&budget),
         block_bytes,
     );
-    let body = zip_entry_body(
+    let body_state = Arc::new(UploadBodyState::default());
+    let body_attempts = Arc::new(AtomicUsize::new(0));
+    let mut first = zip_entry_body(
         Arc::clone(&store),
         plan.clone(),
         plan.size,
-        Arc::new(UploadBodyState::default()),
-        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&body_state),
+        Arc::clone(&body_attempts),
         None,
     );
-    let mut first = body.into_inner();
-    let mut replay_body = first.try_clone().expect("retryable ZIP body");
+    let mut replay_body = zip_entry_body(
+        Arc::clone(&store),
+        plan.clone(),
+        plan.size,
+        body_state,
+        body_attempts,
+        None,
+    );
 
     poll_body_once(&mut first);
     wait_for_test_condition(|| {
@@ -1563,14 +1454,10 @@ async fn dropped_upload_body_cancels_global_capacity_wait_and_replays() {
     assert_eq!(stats.source_global_memory_for_test().1, block_bytes as u64);
 
     drop(held_capacity);
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(1),
-        aws_sdk_s3::primitives::ByteStream::new(replay_body).collect(),
-    )
-    .await
-    .expect("replayed body should not hang after capacity cancellation")
-    .expect("replayed body after capacity cancellation")
-    .into_bytes();
+    let bytes = tokio::time::timeout(Duration::from_secs(1), replay_body.collect_bytes())
+        .await
+        .expect("replayed body should not hang after capacity cancellation")
+        .expect("replayed body after capacity cancellation");
 
     assert_eq!(bytes.as_ref(), b"capacity replay");
     assert_eq!(replay.actual_requests().count(), 1);
@@ -1632,16 +1519,24 @@ async fn dropped_upload_body_cancels_ranged_get_and_replays() {
         let budget = SourceByteBudget::new(BLOCK_BYTES, Arc::clone(&stats), false)
             .expect("valid test source budget");
         let store = pending_replay_store(&zip, &plan, replay.clone(), budget, BLOCK_BYTES);
-        let body = zip_entry_body(
+        let body_state = Arc::new(UploadBodyState::default());
+        let body_attempts = Arc::new(AtomicUsize::new(0));
+        let mut first = zip_entry_body(
             Arc::clone(&store),
             plan.clone(),
             plan.size,
-            Arc::new(UploadBodyState::default()),
-            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&body_state),
+            Arc::clone(&body_attempts),
             None,
         );
-        let mut first = body.into_inner();
-        let mut replay_body = first.try_clone().expect("retryable ZIP body");
+        let mut replay_body = zip_entry_body(
+            Arc::clone(&store),
+            plan.clone(),
+            plan.size,
+            body_state,
+            body_attempts,
+            None,
+        );
 
         poll_body_once(&mut first);
         wait_for_test_condition(|| {
@@ -1674,14 +1569,10 @@ async fn dropped_upload_body_cancels_ranged_get_and_replays() {
         replay_get_released.store(true, Ordering::Release);
         replay_get_waker.wake();
 
-        let bytes = tokio::time::timeout(
-            Duration::from_secs(1),
-            aws_sdk_s3::primitives::ByteStream::new(replay_body).collect(),
-        )
-        .await
-        .expect("replayed body should not hang after ranged GET cancellation")
-        .expect("replayed body after ranged GET cancellation")
-        .into_bytes();
+        let bytes = tokio::time::timeout(Duration::from_secs(1), replay_body.collect_bytes())
+            .await
+            .expect("replayed body should not hang after ranged GET cancellation")
+            .expect("replayed body after ranged GET cancellation");
 
         assert_eq!(bytes.as_ref(), expected);
         assert!(get_dropped.load(Ordering::Acquire));
@@ -1790,21 +1681,13 @@ async fn ranged_get_rejects_a_missing_content_range() {
 
 #[test]
 fn ranged_get_classifies_timeout_and_construction_failures() {
-    let timeout = range_get_request_error(aws_sdk_s3::error::SdkError::<
-        aws_sdk_s3::operation::get_object::GetObjectError,
-    >::timeout_error(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "injected timeout",
-    )));
+    let timeout = range_get_request_error(AwsError::TimeoutError("injected timeout".to_string()));
     assert!(timeout.retryable);
     assert!(!timeout.throttled);
 
-    let construction = range_get_request_error(aws_sdk_s3::error::SdkError::<
-        aws_sdk_s3::operation::get_object::GetObjectError,
-    >::construction_failure(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        "injected construction failure",
-    )));
+    let construction = range_get_request_error(AwsError::ConstructionFailure(
+        "injected construction failure".to_string(),
+    ));
     assert!(!construction.retryable);
     assert!(!construction.throttled);
 }
@@ -1945,11 +1828,10 @@ fn gated_first_block_source_client(
     waker: Arc<AtomicWaker>,
 ) -> Arc<SourceClient> {
     let len = source.len() as u64;
-    let http = aws_smithy_http_client::test_util::infallible_client_fn(move |request| {
+    let http = HttpClient::from_handler(move |request| {
         let (start, end) = request
             .headers()
             .get("range")
-            .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("bytes="))
             .and_then(|value| value.split_once('-'))
             .and_then(|(start, end)| Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?)))
@@ -1964,7 +1846,7 @@ fn gated_first_block_source_client(
             );
         if start == 0 {
             response
-                .body(SdkBody::from_body_1_x(GatedResponseBody {
+                .body(HttpBody::from_body(GatedResponseBody {
                     started: Arc::clone(&started),
                     released: Arc::clone(&released),
                     waker: Arc::clone(&waker),
@@ -1972,25 +1854,11 @@ fn gated_first_block_source_client(
                 }))
                 .unwrap()
         } else {
-            response.body(SdkBody::from(bytes.to_vec())).unwrap()
+            response.body(HttpBody::from(bytes.to_vec())).unwrap()
         }
     });
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version_latest()
-        .region(aws_sdk_s3::config::Region::new("us-east-1"))
-        .credentials_provider(aws_sdk_s3::config::Credentials::new(
-            "test-access-key",
-            "test-secret-key",
-            None,
-            None,
-            "shin-bucket-deployment-test",
-        ))
-        .endpoint_url("https://s3.test")
-        .force_path_style(true)
-        .http_client(http)
-        .build();
     Arc::new(SourceClient {
-        client: aws_sdk_s3::Client::from_conf(config),
+        client: S3Client::new(Arc::new(AwsConfig::for_test()), http),
         bucket: "bucket".to_string(),
         key: "archive.zip".to_string(),
         len,
@@ -2158,7 +2026,7 @@ fn pending_replay_store(
     .expect("store constructs")
 }
 
-fn poll_body_once(body: &mut SdkBody) {
+fn poll_body_once(body: &mut HttpBody) {
     let mut context = Context::from_waker(std::task::Waker::noop());
     assert!(Pin::new(body).poll_frame(&mut context).is_pending());
 }
@@ -2250,6 +2118,7 @@ fn ready_store(
             remaining_claims,
             live_claims: 0,
             replay_priority: false,
+            is_preloaded: false,
             budget_permit: None,
             status: SourceBlockStatus::Ready(bytes),
         })
@@ -2340,39 +2209,19 @@ fn plan_with_span(
     )
 }
 
-fn dummy_s3_client() -> aws_sdk_s3::Client {
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version_latest()
-        .region(aws_sdk_s3::config::Region::new("us-east-1"))
-        .credentials_provider(aws_sdk_s3::config::Credentials::new(
-            "test-access-key",
-            "test-secret-key",
-            None,
-            None,
-            "shin-bucket-deployment-test",
-        ))
-        .build();
-    aws_sdk_s3::Client::from_conf(config)
+fn dummy_s3_client() -> S3Client {
+    S3Client::new(
+        Arc::new(AwsConfig::for_test()),
+        HttpClient::from_replay(StaticReplayClient::new(Vec::new())),
+    )
 }
 
 fn replay_source_client(replay: StaticReplayClient, len: u64) -> Arc<SourceClient> {
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version_latest()
-        .region(aws_sdk_s3::config::Region::new("us-east-1"))
-        .credentials_provider(aws_sdk_s3::config::Credentials::new(
-            "test-access-key",
-            "test-secret-key",
-            None,
-            None,
-            "shin-bucket-deployment-test",
-        ))
-        .endpoint_url("https://s3.test")
-        .force_path_style(true)
-        .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(3))
-        .http_client(replay)
-        .build();
     Arc::new(SourceClient {
-        client: aws_sdk_s3::Client::from_conf(config),
+        client: S3Client::new(
+            Arc::new(AwsConfig::for_test()),
+            HttpClient::from_replay(replay),
+        ),
         bucket: "bucket".to_string(),
         key: "archive.zip".to_string(),
         len,
@@ -2452,9 +2301,9 @@ fn source_tail_replay_event(
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/bucket/archive.zip")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
-        response.body(SdkBody::from(body)).unwrap(),
+        response.body(HttpBody::from(body)).unwrap(),
     )
 }
 
@@ -2549,11 +2398,11 @@ async fn source_metadata_reports_an_empty_object_as_too_short() {
     let state = replay_app_state(StaticReplayClient::new(vec![ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/bucket/archive.zip")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(416)
-            .body(SdkBody::from(
+            .body(HttpBody::from(
                 "<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>",
             ))
             .unwrap(),
@@ -2574,11 +2423,11 @@ async fn source_metadata_failure_names_the_source_and_region_requirement() {
     let state = replay_app_state(StaticReplayClient::new(vec![ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/bucket/archive.zip")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(403)
-            .body(SdkBody::from(
+            .body(HttpBody::from(
                 "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>",
             ))
             .unwrap(),
@@ -2621,12 +2470,12 @@ fn get_error_event(status: u16, code: &str) -> ReplayEvent {
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(status)
             .header("content-type", "application/xml")
-            .body(SdkBody::from(body.into_bytes()))
+            .body(HttpBody::from(body.into_bytes()))
             .unwrap(),
     )
 }
@@ -2645,9 +2494,9 @@ fn get_range_response(bytes: &'static [u8], content_range: Option<&str>) -> Repl
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
-        response.body(SdkBody::from(bytes)).unwrap(),
+        response.body(HttpBody::from(bytes)).unwrap(),
     )
 }
 
@@ -2662,13 +2511,13 @@ fn get_range_success_bytes(bytes: Vec<u8>, start: u64, source_len: u64) -> Repla
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(206)
             .header("content-length", len)
             .header("content-range", format!("bytes {start}-{end}/{source_len}"))
-            .body(SdkBody::from(bytes))
+            .body(HttpBody::from(bytes))
             .unwrap(),
     )
 }
@@ -2692,13 +2541,13 @@ fn get_pending_range_event(
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(206)
             .header("content-length", len)
             .header("content-range", format!("bytes {start}-{end}/{source_len}"))
-            .body(SdkBody::from_body_1_x(PendingResponseBody {
+            .body(HttpBody::from_body(PendingResponseBody {
                 started,
                 dropped,
                 content_length: len as u64,
@@ -2719,7 +2568,7 @@ fn get_gated_range_event(
     ReplayEvent::new(
         Request::builder()
             .uri("https://s3.test/expected")
-            .body(SdkBody::empty())
+            .body(HttpBody::empty())
             .unwrap(),
         Response::builder()
             .status(206)
@@ -2733,7 +2582,7 @@ fn get_gated_range_event(
                     source.len()
                 ),
             )
-            .body(SdkBody::from_body_1_x(GatedResponseBody {
+            .body(HttpBody::from_body(GatedResponseBody {
                 started,
                 released,
                 waker,
@@ -2749,11 +2598,10 @@ fn recording_source_client(
     requests: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
 ) -> Arc<SourceClient> {
     let len = source.len() as u64;
-    let http = aws_smithy_http_client::test_util::infallible_client_fn(move |request| {
+    let http = HttpClient::from_handler(move |request| {
         let (start, end) = request
             .headers()
             .get("range")
-            .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("bytes="))
             .and_then(|value| value.split_once('-'))
             .and_then(|(start, end)| Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?)))
@@ -2767,25 +2615,11 @@ fn recording_source_client(
                 "content-range",
                 format!("bytes {start}-{end}/{}", source.len()),
             )
-            .body(SdkBody::from(bytes))
+            .body(HttpBody::from(bytes))
             .unwrap()
     });
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version_latest()
-        .region(aws_sdk_s3::config::Region::new("us-east-1"))
-        .credentials_provider(aws_sdk_s3::config::Credentials::new(
-            "test-access-key",
-            "test-secret-key",
-            None,
-            None,
-            "shin-bucket-deployment-test",
-        ))
-        .endpoint_url("https://s3.test")
-        .force_path_style(true)
-        .http_client(http)
-        .build();
     Arc::new(SourceClient {
-        client: aws_sdk_s3::Client::from_conf(config),
+        client: S3Client::new(Arc::new(AwsConfig::for_test()), http),
         bucket: "bucket".to_string(),
         key: "archive.zip".to_string(),
         len,
@@ -2827,7 +2661,7 @@ async fn a_directory_larger_than_the_tail_is_fetched_as_its_exact_range() {
         false,
     )
     .expect("valid test source budget");
-    let prepared = prepare_zip_directory_reader(
+    let prepared = prepare_zip_directory(
         source,
         SCAN_BYTES,
         budget,
@@ -2839,11 +2673,8 @@ async fn a_directory_larger_than_the_tail_is_fetched_as_its_exact_range() {
     )
     .await
     .expect("directory preflight");
-    let reader = async_zip::base::read::seek::ZipFileReader::with_tokio(prepared.reader)
-        .await
-        .expect("preloaded parser");
 
-    assert_eq!(reader.file().entries().len(), ENTRIES);
+    assert_eq!(prepared.entries.len(), ENTRIES);
     assert_eq!(
         *requests.lock().unwrap(),
         vec![(central_directory_start, tail_start as u64 - 1)],
