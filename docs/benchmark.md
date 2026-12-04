@@ -113,10 +113,9 @@ Object, byte, catalog, deletion, and callback work counters and fetched source b
 Independent cleanup confirmed all 60 planned stacks reached `DELETE_COMPLETE` and all 60 captured buckets returned `NoSuchBucket` for each run, with no cleanup errors. Both validated sample sets and matching run records are retained in the ledger; the earlier incomplete attempt remains excluded. This decision covers the measured arm64 M03 provider commit, not the later complete release candidate or x86 performance. The rebuilt x86 artifact has separate local correctness coverage, and deployed correctness/replacement verification remains a separate release gate. Repetitions ran concurrently, so local wall and CDK deployment times must not be compared directly with older sequential runs.
 
 <!-- benchmark-ci:start -->
-
 ## Latest CI benchmark
 
-The latest complete canonical five-repetition run was collected by GitHub Actions on 2026-09-25 from source commit `61df471`. It contains five independently collected parallel repetitions of all canonical profiles across all four phases. The sanitized run UUID is `082cd0d2-8b83-42a0-9a98-62e4a6d7f1e9`; raw AWS output remains outside git.
+The latest complete canonical five-repetition run was collected by GitHub Actions on 2026-12-04 from source commit `f624ab2`. It contains five independently collected parallel repetitions of all canonical profiles across all four phases. The sanitized run UUID is `e71acce4-3942-4299-a7ff-abd5a5c20dfa`; raw AWS output remains outside git.
 
 | Field                 | Value                                                      |
 | --------------------- | ---------------------------------------------------------- |
@@ -127,30 +126,30 @@ The latest complete canonical five-repetition run was collected by GitHub Action
 
 | Profile     |  MiB | Max concurrency | Phase              |   n | Provider s, Shin / AWS | AWS/Shin | Local wall s, Shin / AWS | Max MiB, Shin / AWS |
 | ----------- | ---: | --------------: | ------------------ | --: | ---------------------: | -------: | -----------------------: | ------------------: |
-| `large-few` | 1024 |              32 | `cold-create`      |   5 |          1.904 / 8.427 |   4.426x |          70.299 / 75.935 |           109 / 451 |
-| `large-few` | 1024 |              32 | `unchanged-update` |   5 |          0.253 / 8.193 |  32.383x |           37.89 / 43.656 |            35 / 451 |
-| `large-few` | 1024 |              32 | `changed-update`   |   5 |          0.461 / 8.387 |  18.193x |          39.176 / 49.686 |            42 / 451 |
-| `large-few` | 1024 |              32 | `pruned-update`    |   5 |          0.543 / 7.985 |  14.705x |              40 / 45.409 |            42 / 421 |
-| `large-few` | 2048 |              64 | `cold-create`      |   5 |          1.207 / 4.639 |   3.843x |          70.221 / 70.281 |           167 / 451 |
-| `large-few` | 2048 |              64 | `unchanged-update` |   5 |          0.224 / 4.691 |  20.942x |          33.174 / 39.484 |            35 / 451 |
-| `large-few` | 2048 |              64 | `changed-update`   |   5 |           0.429 / 4.62 |  10.769x |          38.009 / 42.661 |            41 / 451 |
-| `large-few` | 2048 |              64 | `pruned-update`    |   5 |          0.499 / 4.434 |   8.886x |          37.908 / 43.856 |            42 / 421 |
-| `mixed`     | 1024 |              32 | `cold-create`      |   5 |          1.224 / 8.952 |   7.314x |           70.44 / 76.995 |            89 / 288 |
-| `mixed`     | 1024 |              32 | `unchanged-update` |   5 |          0.289 / 9.264 |  32.055x |           33.18 / 43.522 |            35 / 287 |
-| `mixed`     | 1024 |              32 | `changed-update`   |   5 |          0.429 / 9.389 |  21.886x |          37.962 / 44.901 |            39 / 288 |
-| `mixed`     | 1024 |              32 | `pruned-update`    |   5 |           1.098 / 9.05 |   8.242x |          37.936 / 48.664 |            39 / 279 |
-| `mixed`     | 2048 |              64 | `cold-create`      |   5 |          0.807 / 5.069 |   6.281x |          65.892 / 75.371 |            98 / 288 |
-| `mixed`     | 2048 |              64 | `unchanged-update` |   5 |          0.239 / 5.028 |  21.038x |          32.655 / 42.049 |            37 / 288 |
-| `mixed`     | 2048 |              64 | `changed-update`   |   5 |           0.387 / 5.22 |  13.488x |          38.603 / 42.434 |            39 / 288 |
-| `mixed`     | 2048 |              64 | `pruned-update`    |   5 |          1.055 / 5.116 |   4.849x |          37.838 / 43.043 |            39 / 280 |
-| `tiny-many` | 1024 |              32 | `cold-create`      |   5 |         2.498 / 23.442 |   9.384x |          70.843 / 91.895 |            55 / 226 |
-| `tiny-many` | 1024 |              32 | `unchanged-update` |   5 |          0.51 / 25.455 |  49.912x |          33.075 / 59.448 |            37 / 224 |
-| `tiny-many` | 1024 |              32 | `changed-update`   |   5 |         0.632 / 24.639 |  38.986x |          38.312 / 73.458 |            38 / 225 |
-| `tiny-many` | 1024 |              32 | `pruned-update`    |   5 |         1.425 / 25.126 |  17.632x |          38.444 / 61.938 |            38 / 221 |
-| `tiny-many` | 2048 |              64 | `cold-create`      |   5 |         1.471 / 13.355 |   9.079x |           70.458 / 80.59 |            69 / 229 |
-| `tiny-many` | 2048 |              64 | `unchanged-update` |   5 |          0.47 / 13.839 |  29.445x |          32.635 / 48.467 |            37 / 229 |
-| `tiny-many` | 2048 |              64 | `changed-update`   |   5 |          0.56 / 13.616 |  24.314x |          35.551 / 53.881 |            38 / 227 |
-| `tiny-many` | 2048 |              64 | `pruned-update`    |   5 |         1.292 / 13.132 |  10.164x |          37.904 / 50.739 |            38 / 225 |
+| `large-few` | 1024 |              32 | `cold-create`      |   5 |          1.613 / 8.959 |   5.554x |          70.402 / 76.719 |           115 / 449 |
+| `large-few` | 1024 |              32 | `unchanged-update` |   5 |          0.186 / 8.745 |  47.016x |          36.352 / 47.386 |            19 / 450 |
+| `large-few` | 1024 |              32 | `changed-update`   |   5 |          0.397 / 8.539 |  21.509x |          38.959 / 55.438 |            25 / 451 |
+| `large-few` | 1024 |              32 | `pruned-update`    |   5 |          0.464 / 8.485 |  18.287x |           39.595 / 47.85 |            25 / 419 |
+| `large-few` | 2048 |              64 | `cold-create`      |   5 |            1.085 / 4.8 |   4.424x |          72.215 / 73.342 |           126 / 450 |
+| `large-few` | 2048 |              64 | `unchanged-update` |   5 |          0.154 / 4.862 |  31.571x |          32.601 / 36.843 |            20 / 449 |
+| `large-few` | 2048 |              64 | `changed-update`   |   5 |           0.334 / 4.92 |  14.731x |          38.725 / 42.253 |            26 / 450 |
+| `large-few` | 2048 |              64 | `pruned-update`    |   5 |          0.407 / 4.652 |   11.43x |          38.438 / 42.366 |            26 / 419 |
+| `mixed`     | 1024 |              32 | `cold-create`      |   5 |          1.022 / 9.359 |   9.158x |          69.847 / 77.466 |            72 / 286 |
+| `mixed`     | 1024 |              32 | `unchanged-update` |   5 |          0.194 / 9.679 |  49.892x |           32.37 / 47.032 |            20 / 285 |
+| `mixed`     | 1024 |              32 | `changed-update`   |   5 |          0.332 / 9.752 |  29.373x |          37.808 / 47.503 |            23 / 285 |
+| `mixed`     | 1024 |              32 | `pruned-update`    |   5 |           0.58 / 9.407 |  16.219x |          38.032 / 47.516 |            23 / 278 |
+| `mixed`     | 2048 |              64 | `cold-create`      |   5 |          0.656 / 5.241 |   7.989x |          68.499 / 73.648 |            75 / 286 |
+| `mixed`     | 2048 |              64 | `unchanged-update` |   5 |           0.165 / 5.42 |  32.848x |          33.819 / 36.828 |            20 / 286 |
+| `mixed`     | 2048 |              64 | `changed-update`   |   5 |          0.293 / 5.501 |  18.775x |          37.568 / 42.364 |            23 / 288 |
+| `mixed`     | 2048 |              64 | `pruned-update`    |   5 |          0.561 / 5.355 |   9.545x |          37.068 / 42.464 |            23 / 278 |
+| `tiny-many` | 1024 |              32 | `cold-create`      |   5 |          2.388 / 24.09 |  10.088x |          68.533 / 89.108 |            32 / 225 |
+| `tiny-many` | 1024 |              32 | `unchanged-update` |   5 |         0.351 / 26.356 |  75.088x |          31.829 / 63.728 |            24 / 222 |
+| `tiny-many` | 1024 |              32 | `changed-update`   |   5 |         0.424 / 26.403 |  62.271x |            37.495 / 66.2 |            24 / 222 |
+| `tiny-many` | 1024 |              32 | `pruned-update`    |   5 |         0.797 / 25.372 |  31.834x |          32.148 / 68.936 |            24 / 221 |
+| `tiny-many` | 2048 |              64 | `cold-create`      |   5 |         1.318 / 14.296 |  10.847x |          68.559 / 78.616 |            36 / 227 |
+| `tiny-many` | 2048 |              64 | `unchanged-update` |   5 |         0.283 / 14.586 |  51.541x |          32.015 / 47.895 |            23 / 225 |
+| `tiny-many` | 2048 |              64 | `changed-update`   |   5 |         0.418 / 14.886 |  35.612x |          37.203 / 53.237 |            23 / 225 |
+| `tiny-many` | 2048 |              64 | `pruned-update`    |   5 |         0.747 / 14.349 |  19.209x |          36.849 / 53.476 |            23 / 225 |
 
 The [complete generated report](../benchmarks/ci-report.md) includes quartiles, end-to-end timings, and per-phase deltas. [Provider telemetry](../benchmarks/ci-telemetry.md) contains the sanitized Shin diagnostic tables.
 

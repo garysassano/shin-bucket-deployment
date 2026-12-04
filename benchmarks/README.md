@@ -41,10 +41,9 @@ README benchmark snapshots use sanitized records from `benchmarks/results.jsonl`
 Only README-linked snapshot SVGs are committed under `benchmarks/snapshots`. The current README-linked set is `mixed`, `tiny-many`, and `large-few` at 2048 MiB / max concurrency 64 from the latest completed canonical run. Temporary alternate layouts can be regenerated locally with `benchmarks/src/render/readme-snapshot.ts`, but should not be kept as committed design history.
 
 <!-- benchmark-ci:start -->
-
 ## Latest Canonical CI Benchmark
 
-GitHub Actions last published a complete five-repetition canonical run dated 2026-09-25 (run `082cd0d2-8b83-42a0-9a98-62e4a6d7f1e9`).
+GitHub Actions last published a complete five-repetition canonical run dated 2026-12-04 (run `e71acce4-3942-4299-a7ff-abd5a5c20dfa`).
 
 - [Comparison report](ci-report.md)
 - [Shin provider telemetry](ci-telemetry.md)
