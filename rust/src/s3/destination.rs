@@ -988,8 +988,10 @@ fn hex_digit(byte: u8) -> Option<u8> {
 fn delete_batch_size(total_keys: usize) -> usize {
     if total_keys <= 16 {
         total_keys.max(1)
-    } else if total_keys <= DELETE_OBJECTS_MAX_KEYS {
-        total_keys.div_ceil(8).clamp(16, 128)
+    } else if total_keys <= DELETE_OBJECTS_MAX_KEYS * 2 {
+        total_keys
+            .div_ceil(DELETE_OBJECTS_CONCURRENCY)
+            .clamp(16, 128)
     } else {
         250
     }
