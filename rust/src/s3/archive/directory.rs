@@ -3,29 +3,63 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
 
-use super::SourceClient;
 use super::budget::{SourceByteBudget, SourcePlanningPermit};
-use super::range_reader::{S3RangeReader, align_down};
+use super::{SourceClient, SourceTail};
 
 const EOCD_SIGNATURE: [u8; 4] = 0x0605_4b50_u32.to_le_bytes();
 const ZIP64_LOCATOR_SIGNATURE: [u8; 4] = 0x0706_4b50_u32.to_le_bytes();
 const ZIP64_EOCD_SIGNATURE: [u8; 4] = 0x0606_4b50_u32.to_le_bytes();
+const CENTRAL_DIRECTORY_HEADER_SIGNATURE: [u8; 4] = 0x0201_4b50_u32.to_le_bytes();
+const ZIP64_EXTRA_HEADER_ID: u16 = 0x0001;
 const EOCD_LEN: u64 = 22;
 const MAX_EOCD_COMMENT_LEN: u64 = u16::MAX as u64;
 const ZIP64_LOCATOR_LEN: u64 = 20;
 const ZIP64_EOCD_MIN_LEN: u64 = 56;
 const MIN_CENTRAL_DIRECTORY_ENTRY_BYTES: u64 = 46;
 const MAX_PARSER_DIRECTORY_BUFFER_BYTES: u64 = 20 * 1024 * 1024;
-/// Chunk used while probing for the end-of-central-directory records. Those structures are
-/// at most `EOCD_LEN + MAX_EOCD_COMMENT_LEN` bytes, so aligning the probe to the streaming
-/// `source_block_bytes` (8 MiB by default) fetched megabytes to read tens of kilobytes.
-const METADATA_SCAN_CHUNK_BYTES: usize = 256 * 1024;
+/// Chunk used for the initial suffix-range GET and EOCD probes. 512 KiB captures
+/// EOCD + Central Directory + tail-placed `.shin/catalog.v1.json` in a single S3 GET
+/// for archives up to ~3,000 files, and captures the entire archive for small zips.
+const METADATA_SCAN_CHUNK_BYTES: usize = 512 * 1024;
 const ENTRY_METADATA_ESTIMATE_BYTES: u64 = 512;
 const DIRECTORY_ALLOCATION_FACTOR: u64 = 4;
 
-pub(crate) struct PreparedZipDirectoryReader {
-    pub(crate) reader: S3RangeReader,
+const UNIX_VERSION_MADE_BY_HOST: u8 = 3;
+const UNIX_FILE_TYPE_MASK: u32 = 0o170_000;
+const UNIX_FILE_TYPE_REGULAR: u32 = 0o100_000;
+const UNIX_FILE_TYPE_DIR: u32 = 0o040_000;
+
+/// One parsed entry from a ZIP Central Directory, supporting both classic 32-bit
+/// fields and ZIP64 extended information (`0x0001`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CentralDirectoryEntry {
+    pub(crate) filename: String,
+    pub(crate) compression_code: u16,
+    pub(crate) general_purpose_flag: u16,
+    pub(crate) crc32: u32,
+    pub(crate) compressed_size: u64,
+    pub(crate) uncompressed_size: u64,
+    pub(crate) header_offset: u64,
+    pub(crate) version_made_by: u16,
+    pub(crate) external_file_attributes: u32,
+}
+
+impl CentralDirectoryEntry {
+    /// Returns true when the entry carries Unix mode bits describing a symlink, FIFO,
+    /// device node, or socket rather than a regular file or directory.
+    pub(crate) fn is_unix_symlink_or_special(&self) -> bool {
+        if ((self.version_made_by >> 8) as u8) != UNIX_VERSION_MADE_BY_HOST {
+            return false;
+        }
+        let file_type = (self.external_file_attributes >> 16) & UNIX_FILE_TYPE_MASK;
+        file_type != 0 && file_type != UNIX_FILE_TYPE_REGULAR && file_type != UNIX_FILE_TYPE_DIR
+    }
+}
+
+pub(crate) struct PreparedZipDirectory {
+    pub(crate) entries: Vec<CentralDirectoryEntry>,
     pub(crate) central_directory_start: u64,
+    pub(crate) preloaded: BTreeMap<u64, Bytes>,
     pub(crate) _planning_permit: SourcePlanningPermit,
 }
 
@@ -37,21 +71,29 @@ struct ZipDirectoryInfo {
     comment_len: u64,
 }
 
-pub(crate) async fn prepare_zip_directory_reader(
+pub(crate) async fn prepare_zip_directory(
     source: std::sync::Arc<SourceClient>,
     chunk_size: usize,
     budget: std::sync::Arc<SourceByteBudget>,
     streaming_headroom_bytes: u64,
-) -> Result<PreparedZipDirectoryReader> {
+    tail: SourceTail,
+) -> Result<PreparedZipDirectory> {
     ensure!(
         source.len() >= EOCD_LEN,
         "source ZIP is too short to contain an end-of-central-directory record"
     );
 
-    let chunk_size = chunk_size.max(1);
-    let scan_chunk_size = chunk_size.min(METADATA_SCAN_CHUNK_BYTES);
+    let scan_chunk_size = metadata_scan_chunk_bytes(chunk_size);
     let mut preloaded = BTreeMap::new();
     let mut preloaded_bytes = 0_u64;
+    if !tail.bytes.is_empty() {
+        preloaded_bytes = tail.bytes.len() as u64;
+        ensure!(
+            preloaded_bytes <= budget.limit_bytes(),
+            "ZIP end-record search exceeds the invocation-global source budget"
+        );
+        preloaded.insert(tail.start, tail.bytes);
+    }
     let eocd_offset = locate_eocd(
         &source,
         scan_chunk_size,
@@ -69,17 +111,20 @@ pub(crate) async fn prepare_zip_directory_reader(
         &mut preloaded_bytes,
     )
     .await?;
-    // Preloaded blocks are keyed by `scan_chunk_size` alignment, so the parser can only
-    // reuse them while it reads at the same alignment. A central directory that outgrows
-    // one scan chunk is read at the streaming chunk size instead, where a single large
-    // aligned GET beats many small sequential ones; those blocks are then dropped.
-    let directory_fits_scan_chunk = info.central_directory_size <= scan_chunk_size as u64;
-    let (reader_chunk_size, reader_preloaded) = if directory_fits_scan_chunk {
-        (scan_chunk_size, preloaded)
-    } else {
-        (chunk_size, BTreeMap::new())
-    };
-    let planning_bytes = directory_memory_estimate(info, preloaded_bytes)?;
+
+    let directory_end = info
+        .central_directory_start
+        .checked_add(info.central_directory_size)
+        .ok_or_else(|| anyhow!("ZIP central-directory range overflowed"))?;
+    let directory_gaps = uncovered_ranges(&preloaded, info.central_directory_start, directory_end);
+    let gap_bytes = directory_gaps
+        .iter()
+        .try_fold(0_u64, |total, (start, end)| total.checked_add(end - start))
+        .ok_or_else(|| anyhow!("ZIP central-directory range overflowed"))?;
+    let resident_bytes = preloaded_bytes
+        .checked_add(gap_bytes)
+        .ok_or_else(|| anyhow!("ZIP planning memory estimate overflowed"))?;
+    let planning_bytes = directory_memory_estimate(info, resident_bytes)?;
     let combined_bytes = planning_bytes
         .checked_add(streaming_headroom_bytes)
         .ok_or_else(|| anyhow!("ZIP planning and streaming memory estimate overflowed"))?;
@@ -92,12 +137,277 @@ pub(crate) async fn prepare_zip_directory_reader(
         .reserve_planning(planning_bytes)
         .await
         .context("failed to reserve source budget for ZIP central-directory planning")?;
+    for (start, end) in directory_gaps {
+        let bytes = source
+            .get_range(start, end - 1)
+            .await
+            .context("failed to read the ZIP central directory")?;
+        preloaded.insert(start, bytes);
+    }
 
-    Ok(PreparedZipDirectoryReader {
-        reader: S3RangeReader::with_preloaded(source, reader_chunk_size, reader_preloaded),
+    let directory_bytes =
+        read_preloaded_span(&preloaded, info.central_directory_start, directory_end)
+            .ok_or_else(|| anyhow!("ZIP central directory bytes were not completely loaded"))?;
+    let entries = parse_central_directory(&directory_bytes, info.entry_count)
+        .context("failed to read zip archive central directory")?;
+
+    Ok(PreparedZipDirectory {
+        entries,
         central_directory_start: info.central_directory_start,
+        preloaded,
         _planning_permit: planning_permit,
     })
+}
+
+/// Parses a complete ZIP Central Directory buffer into `CentralDirectoryEntry` records.
+pub(crate) fn parse_central_directory(
+    bytes: &[u8],
+    expected_entries: u64,
+) -> Result<Vec<CentralDirectoryEntry>> {
+    let capacity = usize::try_from(expected_entries)
+        .ok()
+        .and_then(|count| {
+            let max_possible = bytes.len() / (MIN_CENTRAL_DIRECTORY_ENTRY_BYTES as usize);
+            (count <= max_possible).then_some(count)
+        })
+        .ok_or_else(|| {
+            anyhow!("ZIP central-directory entry count cannot fit in the declared directory size")
+        })?;
+    let mut entries = Vec::with_capacity(capacity);
+    let mut pos = 0_usize;
+
+    while pos < bytes.len() {
+        ensure!(
+            bytes.len() - pos >= MIN_CENTRAL_DIRECTORY_ENTRY_BYTES as usize,
+            "truncated ZIP central-directory entry header"
+        );
+        ensure!(
+            bytes[pos..pos + 4] == CENTRAL_DIRECTORY_HEADER_SIGNATURE,
+            "invalid ZIP central-directory entry signature"
+        );
+
+        let version_made_by = u16_at(bytes, pos + 4)?;
+        let general_purpose_flag = u16_at(bytes, pos + 8)?;
+        let compression_code = u16_at(bytes, pos + 10)?;
+        let crc32 = u32_at(bytes, pos + 16)?;
+        let compressed_size_32 = u32_at(bytes, pos + 20)?;
+        let uncompressed_size_32 = u32_at(bytes, pos + 24)?;
+        let filename_len = u16_at(bytes, pos + 28)? as usize;
+        let extra_len = u16_at(bytes, pos + 30)? as usize;
+        let comment_len = u16_at(bytes, pos + 32)? as usize;
+        let disk_number_start = u16_at(bytes, pos + 34)?;
+        let external_file_attributes = u32_at(bytes, pos + 38)?;
+        let header_offset_32 = u32_at(bytes, pos + 42)?;
+
+        let name_start = pos + 46;
+        let extra_start = name_start
+            .checked_add(filename_len)
+            .ok_or_else(|| anyhow!("ZIP central-directory filename length overflowed"))?;
+        let comment_start = extra_start
+            .checked_add(extra_len)
+            .ok_or_else(|| anyhow!("ZIP central-directory extra field length overflowed"))?;
+        let next_pos = comment_start
+            .checked_add(comment_len)
+            .ok_or_else(|| anyhow!("ZIP central-directory comment length overflowed"))?;
+        ensure!(
+            next_pos <= bytes.len(),
+            "truncated ZIP central-directory variable fields"
+        );
+
+        let filename = std::str::from_utf8(&bytes[name_start..extra_start])
+            .map_err(|err| anyhow!("invalid UTF-8 ZIP entry path: {err}"))?
+            .to_owned();
+
+        let (uncompressed_size, compressed_size, header_offset, disk_start) = resolve_zip64_fields(
+            &bytes[extra_start..comment_start],
+            uncompressed_size_32,
+            compressed_size_32,
+            header_offset_32,
+            disk_number_start,
+        )?;
+        ensure!(
+            disk_start == 0,
+            "split ZIP central-directory entries are not supported"
+        );
+
+        entries.push(CentralDirectoryEntry {
+            filename,
+            compression_code,
+            general_purpose_flag,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            header_offset,
+            version_made_by,
+            external_file_attributes,
+        });
+        pos = next_pos;
+    }
+
+    ensure!(
+        entries.len() as u64 == expected_entries,
+        "ZIP central-directory entry count {} does not match declared entry count {expected_entries}",
+        entries.len()
+    );
+
+    Ok(entries)
+}
+
+fn resolve_zip64_fields(
+    extra: &[u8],
+    uncompressed_size_32: u32,
+    compressed_size_32: u32,
+    header_offset_32: u32,
+    disk_number_start_16: u16,
+) -> Result<(u64, u64, u64, u32)> {
+    let need_uncompressed = uncompressed_size_32 == u32::MAX;
+    let need_compressed = compressed_size_32 == u32::MAX;
+    let need_offset = header_offset_32 == u32::MAX;
+    let need_disk = disk_number_start_16 == u16::MAX;
+
+    if !need_uncompressed && !need_compressed && !need_offset && !need_disk {
+        return Ok((
+            u64::from(uncompressed_size_32),
+            u64::from(compressed_size_32),
+            u64::from(header_offset_32),
+            u32::from(disk_number_start_16),
+        ));
+    }
+
+    let mut pos = 0_usize;
+    while pos + 4 <= extra.len() {
+        let header_id = u16_at(extra, pos)?;
+        let data_size = u16_at(extra, pos + 2)? as usize;
+        let data_start = pos + 4;
+        let data_end = data_start
+            .checked_add(data_size)
+            .ok_or_else(|| anyhow!("ZIP extra field length overflowed"))?;
+        ensure!(
+            data_end <= extra.len(),
+            "truncated ZIP extra field in central directory"
+        );
+        if header_id == ZIP64_EXTRA_HEADER_ID {
+            let field = &extra[data_start..data_end];
+            let mut cursor = 0_usize;
+            let uncompressed_size = if need_uncompressed {
+                let value =
+                    u64_at(field, cursor).context("ZIP64 extra field missing uncompressed size")?;
+                cursor += 8;
+                value
+            } else {
+                u64::from(uncompressed_size_32)
+            };
+            let compressed_size = if need_compressed {
+                let value =
+                    u64_at(field, cursor).context("ZIP64 extra field missing compressed size")?;
+                cursor += 8;
+                value
+            } else {
+                u64::from(compressed_size_32)
+            };
+            let header_offset = if need_offset {
+                let value = u64_at(field, cursor)
+                    .context("ZIP64 extra field missing local header offset")?;
+                cursor += 8;
+                value
+            } else {
+                u64::from(header_offset_32)
+            };
+            let disk_start = if need_disk {
+                u32_at(field, cursor).context("ZIP64 extra field missing disk start number")?
+            } else {
+                u32::from(disk_number_start_16)
+            };
+            return Ok((
+                uncompressed_size,
+                compressed_size,
+                header_offset,
+                disk_start,
+            ));
+        }
+        pos = data_end;
+    }
+
+    Err(anyhow!(
+        "ZIP entry contains ZIP64 sentinel fields without a ZIP64 extended information extra field"
+    ))
+}
+
+/// Reads an already-preloaded contiguous byte span from `preloaded`, returning a zero-copy
+/// `Bytes::slice` when one preloaded block covers it or stitching contiguous blocks. Returns
+/// `None` if any byte in `start..end_exclusive` is not present in `preloaded`.
+pub(crate) fn read_preloaded_span(
+    preloaded: &BTreeMap<u64, Bytes>,
+    start: u64,
+    end_exclusive: u64,
+) -> Option<Bytes> {
+    if end_exclusive < start {
+        return None;
+    }
+    if start == end_exclusive {
+        return Some(Bytes::new());
+    }
+    if let Some((block_start, block)) = covering_block(preloaded, start) {
+        let block_end = block_start.checked_add(block.len() as u64)?;
+        if end_exclusive <= block_end {
+            let rel_start = usize::try_from(start - block_start).ok()?;
+            let rel_end = usize::try_from(end_exclusive - block_start).ok()?;
+            return Some(block.slice(rel_start..rel_end));
+        }
+    }
+
+    let len = usize::try_from(end_exclusive - start).ok()?;
+    let mut out = Vec::with_capacity(len);
+    let mut position = start;
+    while position < end_exclusive {
+        let (block_start, block) = covering_block(preloaded, position)?;
+        let rel_start = usize::try_from(position - block_start).ok()?;
+        let remaining = usize::try_from(end_exclusive - position).ok()?;
+        let take = remaining.min(block.len().saturating_sub(rel_start));
+        if take == 0 {
+            return None;
+        }
+        out.extend_from_slice(&block[rel_start..rel_start + take]);
+        position += take as u64;
+    }
+    Some(Bytes::from(out))
+}
+
+/// Size of the suffix the source metadata read fetches, and of every end-record probe.
+pub(crate) fn metadata_scan_chunk_bytes(source_block_bytes: usize) -> usize {
+    source_block_bytes.clamp(1, METADATA_SCAN_CHUNK_BYTES)
+}
+
+fn align_down(offset: u64, chunk_size: u64) -> u64 {
+    let chunk_size = chunk_size.max(1);
+    (offset / chunk_size) * chunk_size
+}
+
+fn covering_block(preloaded: &BTreeMap<u64, Bytes>, offset: u64) -> Option<(u64, &Bytes)> {
+    let (&start, bytes) = preloaded.range(..=offset).next_back()?;
+    let end = start.saturating_add(bytes.len() as u64);
+    (offset < end).then_some((start, bytes))
+}
+
+/// The sub-ranges of `start..end` that no preloaded block covers, in order.
+fn uncovered_ranges(preloaded: &BTreeMap<u64, Bytes>, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut gaps = Vec::new();
+    let mut position = start;
+    while position < end {
+        if let Some(block_end) = covering_block(preloaded, position)
+            .map(|(block_start, block)| block_start + block.len() as u64)
+        {
+            position = block_end;
+            continue;
+        }
+        let gap_end = preloaded
+            .range(position..)
+            .next()
+            .map_or(end, |(next_start, _)| (*next_start).min(end));
+        gaps.push((position, gap_end));
+        position = gap_end;
+    }
+    gaps
 }
 
 async fn locate_eocd(
@@ -429,16 +739,21 @@ async fn load_block_for_offset(
         offset < source.len(),
         "ZIP metadata offset is outside the source object"
     );
-    let chunk_size = chunk_size.max(1) as u64;
-    let start = align_down(offset, chunk_size);
-    if preloaded.contains_key(&start) {
+    if let Some((start, _)) = covering_block(preloaded, offset) {
         return Ok(start);
     }
-    let end = source
-        .len()
-        .saturating_sub(1)
-        .min(start.saturating_add(chunk_size - 1));
-    let len = end - start + 1;
+    let chunk_size = chunk_size.max(1) as u64;
+    let start = align_down(offset, chunk_size);
+    // Stop before the next cached block (the source tail, for instance) rather than
+    // fetching its bytes a second time.
+    let end_exclusive = source.len().min(start.saturating_add(chunk_size)).min(
+        preloaded
+            .range(offset..)
+            .next()
+            .map_or(u64::MAX, |(next_start, _)| *next_start),
+    );
+    let end = end_exclusive - 1;
+    let len = end_exclusive - start;
     let projected = preloaded_bytes
         .checked_add(len)
         .ok_or_else(|| anyhow!("preloaded ZIP metadata size overflowed"))?;
@@ -486,15 +801,69 @@ fn u64_at(bytes: &[u8], offset: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(field_at(bytes, offset)?))
 }
 
+/// Parses a complete ZIP archive buffer in memory (for unit tests and benchmarks).
+#[cfg(test)]
+pub(crate) fn parse_zip_directory_from_slice(bytes: &[u8]) -> Result<Vec<CentralDirectoryEntry>> {
+    ensure!(
+        bytes.len() as u64 >= EOCD_LEN,
+        "source ZIP is too short to contain an end-of-central-directory record"
+    );
+    let source_len = bytes.len() as u64;
+    let search_start = source_len.saturating_sub(EOCD_LEN + MAX_EOCD_COMMENT_LEN) as usize;
+    let latest_signature = (source_len - EOCD_LEN) as usize;
+    let eocd_offset = (search_start..=latest_signature)
+        .rev()
+        .find(|&pos| {
+            bytes[pos..pos + 4] == EOCD_SIGNATURE
+                && u16_at(bytes, pos + 20).ok().and_then(|comment| {
+                    (pos as u64)
+                        .checked_add(EOCD_LEN)
+                        .and_then(|end| end.checked_add(comment as u64))
+                }) == Some(source_len)
+        })
+        .ok_or_else(|| anyhow!("unable to locate a bound ZIP end-of-central-directory record"))?;
+    let entries = u16_at(bytes, eocd_offset + 10)?;
+    let directory_size = u32_at(bytes, eocd_offset + 12)?;
+    let directory_start = u32_at(bytes, eocd_offset + 16)?;
+    let (cd_start, cd_size, entry_count, boundary) = if eocd_offset >= ZIP64_LOCATOR_LEN as usize
+        && bytes
+            [eocd_offset - ZIP64_LOCATOR_LEN as usize..eocd_offset - ZIP64_LOCATOR_LEN as usize + 4]
+            == ZIP64_LOCATOR_SIGNATURE
+    {
+        let locator_offset = eocd_offset - ZIP64_LOCATOR_LEN as usize;
+        let zip64_offset = u64_at(bytes, locator_offset + 8)? as usize;
+        ensure!(
+            bytes.get(zip64_offset..zip64_offset + 4) == Some(&ZIP64_EOCD_SIGNATURE),
+            "invalid ZIP64 end-of-central-directory signature"
+        );
+        let z_entries = u64_at(bytes, zip64_offset + 32)?;
+        let z_size = u64_at(bytes, zip64_offset + 40)?;
+        let z_start = u64_at(bytes, zip64_offset + 48)?;
+        (z_start, z_size, z_entries, zip64_offset as u64)
+    } else {
+        (
+            directory_start as u64,
+            directory_size as u64,
+            entries as u64,
+            eocd_offset as u64,
+        )
+    };
+    let info = ZipDirectoryInfo {
+        central_directory_start: cd_start,
+        central_directory_size: cd_size,
+        entry_count,
+        comment_len: 0,
+    };
+    validate_directory_info(info, boundary, source_len)?;
+    let cd_end = (cd_start + cd_size) as usize;
+    parse_central_directory(&bytes[cd_start as usize..cd_end], entry_count)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
-    use async_zip::base::read::seek::ZipFileReader;
-
     use super::{
-        ZipDirectoryInfo, directory_memory_estimate, u16_at, u32_at, u64_at,
-        validate_directory_info,
+        ZipDirectoryInfo, directory_memory_estimate, parse_zip_directory_from_slice, u16_at,
+        u32_at, u64_at, validate_directory_info,
     };
 
     #[test]
@@ -539,8 +908,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn hostile_zip64_entry_count_is_rejected_before_allocation() {
+    #[test]
+    fn hostile_zip64_entry_count_is_rejected_before_allocation() {
         let declared_entries = 1_u64 << 40;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&0x0606_4b50_u32.to_le_bytes());
@@ -566,10 +935,8 @@ mod tests {
         bytes.extend_from_slice(&u32::MAX.to_le_bytes());
         bytes.extend_from_slice(&0_u16.to_le_bytes());
 
-        let error = ZipFileReader::with_tokio(Cursor::new(bytes))
-            .await
-            .err()
-            .expect("hostile entry count must fail");
+        let error =
+            parse_zip_directory_from_slice(&bytes).expect_err("hostile entry count must fail");
 
         assert!(error.to_string().contains("entry count"));
     }

@@ -2,13 +2,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use aws_lambda_events::event::cloudformation::CloudFormationCustomResourceRequest;
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use http::{Method, Request, StatusCode};
 use serde_json::{Map, Value, json};
 use tokio::time::{Instant as TokioInstant, sleep_until, timeout_at};
+use url::Url;
 
+use crate::aws::{AwsError, HttpBody, HttpClient};
 use crate::diagnostics::DeploymentStats;
 use crate::util::{duration_ms, sanitize_diagnostic};
 
 use super::RequestEnvelope;
+
+const RESPONSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) const MAX_FAILURE_REASON_BYTES: usize = 1024;
 pub(super) const MAX_CLOUDFORMATION_RESPONSE_BYTES: usize = 4096;
@@ -72,8 +78,8 @@ pub(super) fn physical_resource_id(request: &RequestEnvelope) -> Option<&str> {
 }
 
 pub(super) async fn send_response(
-    http: &reqwest::Client,
-    response_url: &reqwest::Url,
+    http: &HttpClient,
+    response_url: &Url,
     body: &[u8],
     deadline: TokioInstant,
     stats: Option<&DeploymentStats>,
@@ -181,10 +187,31 @@ impl CallbackRetryPolicy {
 }
 
 async fn send_response_with_policy(
-    http: &reqwest::Client,
-    response_url: &reqwest::Url,
+    http: &HttpClient,
+    response_url: &Url,
     body: &[u8],
     deadline: TokioInstant,
+    retry: CallbackRetryPolicy,
+    stats: Option<&DeploymentStats>,
+) -> Result<()> {
+    send_response_with_policy_and_timeout(
+        http,
+        response_url,
+        body,
+        deadline,
+        RESPONSE_REQUEST_TIMEOUT,
+        retry,
+        stats,
+    )
+    .await
+}
+
+async fn send_response_with_policy_and_timeout(
+    http: &HttpClient,
+    response_url: &Url,
+    body: &[u8],
+    deadline: TokioInstant,
+    request_timeout: Duration,
     retry: CallbackRetryPolicy,
     stats: Option<&DeploymentStats>,
 ) -> Result<()> {
@@ -202,15 +229,24 @@ async fn send_response_with_policy(
         if let Some(stats) = stats {
             stats.record_callback_attempt(attempt > 1);
         }
-        let response = timeout_at(
-            deadline,
-            http.put(response_url.clone())
-                .header("content-type", "")
-                .header("content-length", body.len())
-                .body(body.to_vec())
-                .send(),
-        )
-        .await;
+        let request = match Request::builder()
+            .method(Method::PUT)
+            .uri(response_url.as_str())
+            .header(CONTENT_TYPE, "")
+            .header(CONTENT_LENGTH, body.len())
+            .body(HttpBody::from(body.to_vec()))
+        {
+            Ok(request) => request,
+            Err(error) => {
+                if let Some(stats) = stats {
+                    stats.record_callback_failure();
+                }
+                return Err(anyhow!(error)).context(format!(
+                    "CloudFormation callback attempt {attempt} failed with a non-retryable transport error"
+                ));
+            }
+        };
+        let response = timeout_at(deadline, http.send_with_timeout(request, request_timeout)).await;
         let response = match response {
             Ok(response) => response,
             Err(error) => {
@@ -227,16 +263,18 @@ async fn send_response_with_policy(
 
         let retry_error = match response {
             Ok(response) if response.status().is_success() => {
+                let _ = response.into_body().collect_bytes().await;
                 if let Some(stats) = stats {
                     stats.record_callback_success();
                 }
                 return Ok(());
             }
             Ok(response) => {
+                let status = response.status();
+                let _ = response.into_body().collect_bytes().await;
                 if let Some(stats) = stats {
                     stats.record_callback_failure();
                 }
-                let status = response.status();
                 if callback_status_is_retryable(status) {
                     anyhow!(
                         "CloudFormation callback attempt {attempt} returned retryable status {status}"
@@ -247,11 +285,11 @@ async fn send_response_with_policy(
                     ));
                 }
             }
-            Err(error) if error.is_connect() || error.is_timeout() => {
+            Err(error) if !matches!(error, AwsError::ConstructionFailure(_)) => {
                 if let Some(stats) = stats {
                     stats.record_callback_failure();
                 }
-                anyhow!(error.without_url()).context(format!(
+                anyhow!("{error}").context(format!(
                     "CloudFormation callback attempt {attempt} failed with a retryable transport error"
                 ))
             }
@@ -259,7 +297,7 @@ async fn send_response_with_policy(
                 if let Some(stats) = stats {
                     stats.record_callback_failure();
                 }
-                return Err(error.without_url()).context(format!(
+                return Err(anyhow!("{error}")).context(format!(
                     "CloudFormation callback attempt {attempt} failed with a non-retryable transport error"
                 ));
             }
@@ -288,16 +326,12 @@ async fn send_response_with_policy(
     ))
 }
 
-fn callback_status_is_retryable(status: reqwest::StatusCode) -> bool {
+fn callback_status_is_retryable(status: StatusCode) -> bool {
     status.is_server_error()
-        || status == reqwest::StatusCode::REQUEST_TIMEOUT
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        // Only the two explicit redirect statuses that preserve the request method
-        // and body are safe to replay on a callback PUT. Other 3xx responses are
-        // non-retryable: replaying a body across them is undefined, and CloudFormation
-        // callback endpoints do not use them.
-        || status == reqwest::StatusCode::TEMPORARY_REDIRECT
-        || status == reqwest::StatusCode::PERMANENT_REDIRECT
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::TEMPORARY_REDIRECT
+        || status == StatusCode::PERMANENT_REDIRECT
 }
 
 fn callback_retry_delay(attempt: usize, retry: CallbackRetryPolicy) -> Duration {
@@ -323,9 +357,9 @@ fn callback_retry_delay(attempt: usize, retry: CallbackRetryPolicy) -> Duration 
 /// URLs target a service-owned bucket through the regional S3 endpoint. Accept
 /// only that bucket/region relationship in a current AWS partition so the
 /// response body and its presigned authorization cannot be sent elsewhere.
-pub(super) fn validate_response_url(response_url: &str) -> Result<reqwest::Url> {
-    let parsed = reqwest::Url::parse(response_url)
-        .map_err(|_| anyhow!("CloudFormation response URL is invalid"))?;
+pub(super) fn validate_response_url(response_url: &str) -> Result<Url> {
+    let parsed =
+        Url::parse(response_url).map_err(|_| anyhow!("CloudFormation response URL is invalid"))?;
     if parsed.scheme() != "https" {
         return Err(anyhow!("CloudFormation response URL must use https"));
     }
@@ -407,20 +441,24 @@ mod tests {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use reqwest::{Client, StatusCode, Url};
+    use http::StatusCode;
     use serde_json::{Map, Value};
     use tokio::time::Instant as TokioInstant;
+    use url::Url;
+
+    use crate::aws::HttpClient;
 
     use super::{
         CallbackRetryPolicy, MAX_CLOUDFORMATION_RESPONSE_BYTES, MAX_FAILURE_REASON_BYTES,
         ResponsePayload, callback_retry_delay, callback_status_is_retryable,
-        sanitize_failure_reason, send_response_with_policy, serialize_failure_response,
+        sanitize_failure_reason, send_response_with_policy_and_timeout, serialize_failure_response,
         serialize_response, validate_response_body_size, validate_response_url,
     };
 
     enum MockCallback {
         Status(u16),
         Timeout(Duration),
+        CloseWithoutResponse,
     }
 
     struct MockCallbackServer {
@@ -495,6 +533,11 @@ mod tests {
                 stream.flush().expect("flush callback response");
             }
             MockCallback::Timeout(duration) => thread::sleep(duration),
+            MockCallback::CloseWithoutResponse => {
+                stream
+                    .shutdown(std::net::Shutdown::Both)
+                    .expect("close callback connection");
+            }
         }
     }
 
@@ -527,12 +570,8 @@ mod tests {
         }
     }
 
-    fn callback_client(timeout: Duration) -> Client {
-        Client::builder()
-            .no_proxy()
-            .timeout(timeout)
-            .build()
-            .expect("callback client")
+    fn callback_client() -> HttpClient {
+        HttpClient::new_live().expect("callback client")
     }
 
     fn test_retry_policy(max_attempts: usize) -> CallbackRetryPolicy {
@@ -570,13 +609,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn callback_retries_a_connection_closed_before_the_response() {
+        let server = MockCallbackServer::start(vec![
+            MockCallback::CloseWithoutResponse,
+            MockCallback::Status(200),
+        ]);
+        let result = send_response_with_policy_and_timeout(
+            &callback_client(),
+            &server.url,
+            b"{}",
+            TokioInstant::now() + Duration::from_secs(5),
+            Duration::from_secs(1),
+            test_retry_policy(3),
+            None,
+        )
+        .await;
+
+        assert!(result.is_ok(), "unexpected callback failure: {result:?}");
+        assert_eq!(server.finish(), 2);
+    }
+
+    #[tokio::test]
     async fn callback_accepts_success_without_retry() {
         let server = MockCallbackServer::start(vec![MockCallback::Status(200)]);
-        let result = send_response_with_policy(
-            &callback_client(Duration::from_secs(1)),
+        let result = send_response_with_policy_and_timeout(
+            &callback_client(),
             &server.url,
             b"{}",
             TokioInstant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
             test_retry_policy(3),
             None,
         )
@@ -590,11 +651,12 @@ mod tests {
     #[tokio::test]
     async fn callback_rejects_zero_attempts_without_sending_a_request() {
         let server = MockCallbackServer::start(Vec::new());
-        let error = send_response_with_policy(
-            &callback_client(Duration::from_secs(1)),
+        let error = send_response_with_policy_and_timeout(
+            &callback_client(),
             &server.url,
             b"{}",
             TokioInstant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
             test_retry_policy(0),
             None,
         )
@@ -609,11 +671,12 @@ mod tests {
     #[tokio::test]
     async fn callback_never_retries_an_other_4xx_response() {
         let server = MockCallbackServer::start(vec![MockCallback::Status(400)]);
-        let result = send_response_with_policy(
-            &callback_client(Duration::from_secs(1)),
+        let result = send_response_with_policy_and_timeout(
+            &callback_client(),
             &server.url,
             b"{}",
             TokioInstant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
             test_retry_policy(3),
             None,
         )
@@ -637,11 +700,12 @@ mod tests {
             MockCallback::Status(429),
             MockCallback::Status(200),
         ]);
-        let result = send_response_with_policy(
-            &callback_client(Duration::from_secs(1)),
+        let result = send_response_with_policy_and_timeout(
+            &callback_client(),
             &server.url,
             b"{}",
             TokioInstant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
             test_retry_policy(4),
             None,
         )
@@ -670,11 +734,12 @@ mod tests {
             MockCallback::Status(503),
             MockCallback::Status(200),
         ]);
-        let result = send_response_with_policy(
-            &callback_client(Duration::from_secs(1)),
+        let result = send_response_with_policy_and_timeout(
+            &callback_client(),
             &server.url,
             b"{}",
             TokioInstant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
             test_retry_policy(3),
             Some(&stats),
         )
@@ -698,11 +763,12 @@ mod tests {
             MockCallback::Timeout(Duration::from_millis(150)),
             MockCallback::Status(200),
         ]);
-        let result = send_response_with_policy(
-            &callback_client(Duration::from_millis(30)),
+        let result = send_response_with_policy_and_timeout(
+            &callback_client(),
             &server.url,
             b"{}",
             TokioInstant::now() + Duration::from_secs(1),
+            Duration::from_millis(30),
             test_retry_policy(2),
             None,
         )
@@ -719,11 +785,12 @@ mod tests {
             MockCallbackServer::start(vec![MockCallback::Timeout(Duration::from_millis(100))]);
         let mut response_url = server.url.clone();
         response_url.set_query(Some("X-Amz-Signature=timeout-secret"));
-        let error = send_response_with_policy(
-            &callback_client(Duration::from_millis(20)),
+        let error = send_response_with_policy_and_timeout(
+            &callback_client(),
             &response_url,
             b"{}",
             TokioInstant::now() + Duration::from_secs(1),
+            Duration::from_millis(20),
             test_retry_policy(1),
             None,
         )
@@ -751,11 +818,12 @@ mod tests {
             "http://{address}/response?X-Amz-Signature=callback-secret"
         ))
         .expect("callback URL");
-        let error = send_response_with_policy(
-            &callback_client(Duration::from_secs(1)),
+        let error = send_response_with_policy_and_timeout(
+            &callback_client(),
             &response_url,
             b"{}",
             TokioInstant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
             test_retry_policy(3),
             None,
         )
@@ -778,11 +846,12 @@ mod tests {
         let stats = crate::diagnostics::DeploymentStats::default();
         let server =
             MockCallbackServer::start(vec![MockCallback::Timeout(Duration::from_millis(150))]);
-        let result = send_response_with_policy(
-            &callback_client(Duration::from_secs(1)),
+        let result = send_response_with_policy_and_timeout(
+            &callback_client(),
             &server.url,
             b"{}",
             TokioInstant::now() + Duration::from_millis(30),
+            Duration::from_secs(1),
             test_retry_policy(3),
             Some(&stats),
         )

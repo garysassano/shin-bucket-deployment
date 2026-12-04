@@ -7,7 +7,7 @@ use crate::diagnostics::DeploymentStats;
 use crate::s3::planner::ZipEntryPlan;
 
 pub(crate) fn resident_store(
-    client: &Client,
+    client: &S3Client,
     bytes: Bytes,
     plan: &ZipEntryPlan,
 ) -> Result<Arc<SourceBlockStore>> {

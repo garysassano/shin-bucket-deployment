@@ -1,43 +1,29 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use aws_sdk_cloudfront::error::ProvideErrorMetadata;
-use aws_sdk_cloudfront::types::{InvalidationBatch, Paths};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::state::AppState;
 
+/// Progressive poll cadence: CloudFront invalidations routinely complete in 3–10 seconds,
+/// so polling progressively (3 s -> 5 s -> 10 s -> 20 s) finishes much sooner than a flat
+/// 20 s first wait while staying gentle on longer-running invalidations.
+const PROGRESSIVE_POLL_BASE_SECS: &[u64] = &[3, 5, 10, 20];
 const INVALIDATION_POLL_INTERVAL: Duration = Duration::from_secs(20);
-/// Jitter added to each poll so that stacks deploying many distributions at once do not
-/// settle into one synchronized 20-second GetInvalidation cadence.
-const INVALIDATION_POLL_JITTER: Duration = Duration::from_secs(5);
+/// Jitter added to each poll so stacks deploying many distributions at once do not
+/// synchronize their GetInvalidation cadence.
+const INVALIDATION_POLL_JITTER: Duration = Duration::from_secs(3);
 const MAX_INVALIDATION_PATH_CHARACTERS: usize = 4_000;
-/// CloudFront's documented per-request file quota: "File invalidation: maximum
-/// number of files allowed in active invalidation requests, excluding wildcard
-/// invalidations" (3,000). A wildcard path (one whose final character is `*`)
-/// does not count toward it. The construct enforces the same bound at
-/// synthesis.
 const MAX_INVALIDATION_PATHS: usize = 3_000;
-/// CloudFront's documented quota of 15 active wildcard invalidations per
-/// distribution is runtime service state, so a request may carry at most this
-/// many wildcard paths: any single request we issue can never alone exceed the
-/// distribution's active-wildcard quota. A wildcard path is one whose final
-/// character is `*`.
 const MAX_WILDCARD_INVALIDATION_PATHS: usize = 15;
+const TOO_MANY_INVALIDATIONS_IN_PROGRESS: &str = "TooManyInvalidationsInProgress";
 
-/// An invalidation created by [`create_invalidation`], ready to be awaited by
-/// [`wait_for_invalidation`]. Splitting creation from the completion wait lets a
-/// deployment create invalidations for several distributions up front and then
-/// `join!`/`try_join!` the waits so they overlap instead of serializing.
 pub(crate) struct CreatedInvalidation {
     distribution_id: String,
     invalidation_id: String,
     missing_distribution_is_success: bool,
 }
 
-/// Creates one CloudFront invalidation. Returns `None` when the caller does not want
-/// to wait for completion (the id is then not needed), or when `NoSuchDistribution`
-/// is treated as success for `missing_distribution_is_success`.
 pub(crate) async fn create_invalidation(
     state: &AppState,
     distribution_id: &str,
@@ -47,50 +33,57 @@ pub(crate) async fn create_invalidation(
     missing_distribution_is_success: bool,
     deadline: Instant,
 ) -> Result<Option<CreatedInvalidation>> {
-    let quantity = validate_invalidation_paths(distribution_paths)?;
-    let batch = InvalidationBatch::builder()
-        .caller_reference(caller_reference)
-        .paths(
-            Paths::builder()
-                .quantity(quantity)
-                .set_items(Some(distribution_paths.to_vec()))
-                .build()?,
-        )
-        .build()?;
+    let _quantity = validate_invalidation_paths(distribution_paths)?;
 
-    let response = match timeout_at(
-        deadline,
-        state
-            .cloudfront
-            .create_invalidation()
-            .distribution_id(distribution_id)
-            .invalidation_batch(batch)
-            .send(),
-    )
-    .await
-    .context("CloudFront invalidation creation exceeded the deployment work deadline")?
-    {
-        Ok(response) => response,
-        Err(error)
-            if missing_distribution_is_success
-                && error
-                    .as_service_error()
-                    .and_then(ProvideErrorMetadata::code)
-                    == Some("NoSuchDistribution") =>
+    let mut attempt = 0_usize;
+    let invalidation_id = loop {
+        match timeout_at(
+            deadline,
+            state.cloudfront.create_invalidation(
+                distribution_id,
+                caller_reference,
+                distribution_paths,
+            ),
+        )
+        .await
+        .context("CloudFront invalidation creation exceeded the deployment work deadline")?
         {
-            return Ok(None);
+            Ok(id) => break id,
+            Err(error)
+                if missing_distribution_is_success
+                    && error.service_code() == Some("NoSuchDistribution") =>
+            {
+                return Ok(None);
+            }
+            Err(error) if error.service_code() == Some(TOO_MANY_INVALIDATIONS_IN_PROGRESS) => {
+                let Some(retry_at) =
+                    next_wait_before_deadline(Instant::now(), deadline, capacity_retry_interval())
+                else {
+                    return Err(error).context(
+                        "CloudFront invalidation capacity did not free up before the deployment work deadline",
+                    );
+                };
+                tracing::warn!(
+                    "CloudFront has too many invalidations in progress for the distribution; retrying"
+                );
+                sleep_until(retry_at).await;
+            }
+            Err(error) if error.is_retryable_status_or_transport() && attempt < 3 => {
+                attempt += 1;
+                let Some(retry_at) =
+                    next_wait_before_deadline(Instant::now(), deadline, Duration::from_secs(2))
+                else {
+                    return Err(error.into());
+                };
+                sleep_until(retry_at).await;
+            }
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => return Err(error.into()),
     };
 
     if !wait_for_completion {
         return Ok(None);
     }
-
-    let invalidation_id = response
-        .invalidation()
-        .map(|invalidation| invalidation.id().to_string())
-        .ok_or_else(|| anyhow!("CreateInvalidation response did not include an invalidation id"))?;
 
     Ok(Some(CreatedInvalidation {
         distribution_id: distribution_id.to_string(),
@@ -99,26 +92,21 @@ pub(crate) async fn create_invalidation(
     }))
 }
 
-/// Polls a previously created invalidation until CloudFront reports it `Completed`.
-/// Several of these waits may run concurrently against the same work deadline.
 pub(crate) async fn wait_for_invalidation(
     state: &AppState,
     created: CreatedInvalidation,
     deadline: Instant,
 ) -> Result<()> {
+    let mut poll_index = 0_usize;
     loop {
-        // Poll after waiting, not before. CreateInvalidation always returns `InProgress`,
-        // so the pre-existing immediate first poll was a guaranteed-useless round trip.
-        sleep_until(next_poll_at(Instant::now(), deadline)?).await;
+        sleep_until(next_poll_at(Instant::now(), deadline, poll_index)?).await;
+        poll_index = poll_index.saturating_add(1);
 
         let status = match timeout_at(
             deadline,
             state
                 .cloudfront
-                .get_invalidation()
-                .distribution_id(&created.distribution_id)
-                .id(&created.invalidation_id)
-                .send(),
+                .get_invalidation_status(&created.distribution_id, &created.invalidation_id),
         )
         .await
         .context("CloudFront invalidation polling exceeded the deployment work deadline")?
@@ -126,41 +114,53 @@ pub(crate) async fn wait_for_invalidation(
             Ok(status) => status,
             Err(error)
                 if created.missing_distribution_is_success
-                    && error
-                        .as_service_error()
-                        .and_then(ProvideErrorMetadata::code)
-                        == Some("NoSuchDistribution") =>
+                    && error.service_code() == Some("NoSuchDistribution") =>
             {
                 return Ok(());
+            }
+            Err(error) if error.is_retryable_status_or_transport() => {
+                tracing::warn!("transient CloudFront GetInvalidation error; retrying on next poll");
+                continue;
             }
             Err(error) => return Err(error.into()),
         };
 
-        let completed = status
-            .invalidation()
-            .map(|invalidation| invalidation.status().eq_ignore_ascii_case("Completed"))
-            .unwrap_or(false);
-
-        if completed {
+        if status.eq_ignore_ascii_case("Completed") {
             return Ok(());
         }
     }
 }
 
-fn next_poll_at(now: Instant, deadline: Instant) -> Result<Instant> {
+fn next_poll_at(now: Instant, deadline: Instant, poll_index: usize) -> Result<Instant> {
     ensure!(
         now < deadline,
         "CloudFront invalidation polling exceeded the deployment work deadline"
     );
-    let next_poll = now.checked_add(poll_interval()).unwrap_or(deadline);
-    ensure!(
-        next_poll < deadline,
-        "CloudFront invalidation did not complete before the deployment work deadline"
-    );
-    Ok(next_poll)
+    next_wait_before_deadline(now, deadline, poll_interval(poll_index)).ok_or_else(|| {
+        anyhow!("CloudFront invalidation did not complete before the deployment work deadline")
+    })
 }
 
-fn poll_interval() -> Duration {
+fn next_wait_before_deadline(
+    now: Instant,
+    deadline: Instant,
+    interval: Duration,
+) -> Option<Instant> {
+    now.checked_add(interval).filter(|wake| *wake < deadline)
+}
+
+fn poll_interval(poll_index: usize) -> Duration {
+    let base_secs = PROGRESSIVE_POLL_BASE_SECS
+        .get(poll_index)
+        .copied()
+        .unwrap_or_else(|| INVALIDATION_POLL_INTERVAL.as_secs());
+    Duration::from_secs(base_secs)
+        + Duration::from_millis(fastrand::u64(
+            0..=INVALIDATION_POLL_JITTER.as_millis() as u64,
+        ))
+}
+
+fn capacity_retry_interval() -> Duration {
     INVALIDATION_POLL_INTERVAL
         + Duration::from_millis(fastrand::u64(
             0..=INVALIDATION_POLL_JITTER.as_millis() as u64,
@@ -210,11 +210,6 @@ pub(crate) fn validate_invalidation_paths(paths: &[String]) -> Result<i32> {
     Ok(quantity)
 }
 
-/// CloudFront documents `~` as unsupported in invalidation paths "whether it's
-/// URL-encoded or not", so the percent-encoded spellings are equally unsupported.
-///
-/// This runs in the provider as well as at synth because protocol callers reach the
-/// custom resource directly and never see the construct's validation.
 fn contains_unsupported_tilde(path: &str) -> bool {
     path.contains('~')
         || path.as_bytes().windows(3).any(|window| {
@@ -234,16 +229,19 @@ mod tests {
 
     use tokio::time::Instant;
 
+    use crate::aws::{HttpBody, ReplayEvent, StaticReplayClient};
+    use crate::state::AppState;
+
     use super::{
         INVALIDATION_POLL_INTERVAL, INVALIDATION_POLL_JITTER, MAX_INVALIDATION_PATH_CHARACTERS,
-        MAX_INVALIDATION_PATHS, MAX_WILDCARD_INVALIDATION_PATHS, invalidation_quantity,
-        next_poll_at, poll_interval, validate_invalidation_paths,
+        MAX_INVALIDATION_PATHS, MAX_WILDCARD_INVALIDATION_PATHS, PROGRESSIVE_POLL_BASE_SECS,
+        create_invalidation, invalidation_quantity, next_poll_at, poll_interval,
+        validate_invalidation_paths,
     };
 
     #[test]
     fn invalidation_paths_accept_the_documented_maximum_length() {
         let path = format!("/{}", "a".repeat(MAX_INVALIDATION_PATH_CHARACTERS - 1));
-
         assert_eq!(validate_invalidation_paths(&[path]).expect("valid path"), 1);
     }
 
@@ -251,23 +249,18 @@ mod tests {
     fn invalidation_paths_reject_empty_missing_slash_and_oversized_values() {
         assert!(validate_invalidation_paths(&[]).is_err());
         assert!(validate_invalidation_paths(&["index.html".to_string()]).is_err());
-
         let path = format!("/{}", "a".repeat(MAX_INVALIDATION_PATH_CHARACTERS));
         assert!(validate_invalidation_paths(&[path]).is_err());
     }
 
     #[test]
     fn invalidation_paths_reject_the_tilde_in_every_spelling() {
-        // CloudFront: "Don't use the `~` character in your path. CloudFront doesn't
-        // support this character for invalidations, whether it's URL-encoded or not."
         for path in ["/~user/*", "/a/%7Euser/*", "/a/%7euser/*", "/trailing~"] {
             assert!(
                 validate_invalidation_paths(&[path.to_string()]).is_err(),
                 "`{path}` must be rejected"
             );
         }
-
-        // A percent sequence that merely looks similar stays valid.
         assert_eq!(
             validate_invalidation_paths(&["/a/%7Db/*".to_string()]).expect("valid path"),
             1
@@ -295,7 +288,6 @@ mod tests {
             validate_invalidation_paths(&max_paths).expect("valid path count"),
             MAX_INVALIDATION_PATHS as i32
         );
-
         let too_many_paths = vec!["/a".to_string(); MAX_INVALIDATION_PATHS + 1];
         assert!(validate_invalidation_paths(&too_many_paths).is_err());
 
@@ -304,26 +296,21 @@ mod tests {
             validate_invalidation_paths(&max_wildcards).expect("valid wildcard count"),
             MAX_WILDCARD_INVALIDATION_PATHS as i32
         );
-
         let too_many_wildcards = vec!["/*".to_string(); MAX_WILDCARD_INVALIDATION_PATHS + 1];
         assert!(validate_invalidation_paths(&too_many_wildcards).is_err());
 
-        // `*` anywhere but the final character is a literal, not a wildcard path.
         let literal_stars = vec!["/a*b".to_string(); MAX_WILDCARD_INVALIDATION_PATHS + 1];
         assert!(validate_invalidation_paths(&literal_stars).is_ok());
     }
 
     #[test]
     fn invalidation_paths_keep_wildcard_paths_out_of_the_file_quota() {
-        // CloudFront's 3,000-file quota excludes wildcard invalidations, so the
-        // documented maximum of each dimension can coexist in one request.
         let mut mixed = vec!["/a".to_string(); MAX_INVALIDATION_PATHS];
         mixed.extend(vec!["/*".to_string(); MAX_WILDCARD_INVALIDATION_PATHS]);
         assert_eq!(
             validate_invalidation_paths(&mixed).expect("valid mixed request"),
             (MAX_INVALIDATION_PATHS + MAX_WILDCARD_INVALIDATION_PATHS) as i32
         );
-
         let mut too_many = vec!["/a".to_string(); MAX_INVALIDATION_PATHS + 1];
         too_many.extend(vec!["/*".to_string(); MAX_WILDCARD_INVALIDATION_PATHS]);
         assert!(validate_invalidation_paths(&too_many).is_err());
@@ -341,24 +328,112 @@ mod tests {
     #[test]
     fn invalidation_polling_never_sleeps_to_or_past_the_work_deadline() {
         let now = Instant::now();
+        let first_base = Duration::from_secs(PROGRESSIVE_POLL_BASE_SECS[0]);
         let generous_deadline =
-            now + INVALIDATION_POLL_INTERVAL + INVALIDATION_POLL_JITTER + Duration::from_secs(1);
-        let next = next_poll_at(now, generous_deadline).expect("room for another poll");
+            now + first_base + INVALIDATION_POLL_JITTER + Duration::from_secs(1);
+        let next = next_poll_at(now, generous_deadline, 0).expect("room for another poll");
 
-        assert!(next >= now + INVALIDATION_POLL_INTERVAL);
-        assert!(next <= now + INVALIDATION_POLL_INTERVAL + INVALIDATION_POLL_JITTER);
-        // The jitter only ever delays a poll, so the un-jittered interval is still the
-        // earliest possible wake-up and remains a valid deadline boundary.
-        assert!(next_poll_at(now, now + INVALIDATION_POLL_INTERVAL).is_err());
-        assert!(next_poll_at(now, now).is_err());
+        assert!(next >= now + first_base);
+        assert!(next <= now + first_base + INVALIDATION_POLL_JITTER);
+        assert!(next_poll_at(now, now + first_base, 0).is_err());
+        assert!(next_poll_at(now, now, 0).is_err());
+    }
+
+    fn cloudfront_replay_state(replay: StaticReplayClient) -> AppState {
+        crate::state::test_app_state_with_replay(replay)
+    }
+
+    fn cloudfront_event(status: u16, body: &str) -> ReplayEvent {
+        ReplayEvent::new(
+            http::Request::builder()
+                .uri("https://cloudfront.test/expected")
+                .body(HttpBody::empty())
+                .unwrap(),
+            http::Response::builder()
+                .status(status)
+                .header("content-type", "text/xml")
+                .body(HttpBody::from(body.to_string()))
+                .unwrap(),
+        )
+    }
+
+    fn too_many_invalidations_event() -> ReplayEvent {
+        cloudfront_event(
+            400,
+            r#"<?xml version="1.0"?><ErrorResponse xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><Error><Type>Sender</Type><Code>TooManyInvalidationsInProgress</Code><Message>busy</Message></Error><RequestId>request</RequestId></ErrorResponse>"#,
+        )
+    }
+
+    fn created_invalidation_event() -> ReplayEvent {
+        cloudfront_event(
+            201,
+            r#"<?xml version="1.0"?><Invalidation xmlns="http://cloudfront.amazonaws.com/doc/2020-05-31/"><Id>INVALIDATION</Id><Status>InProgress</Status><CreateTime>2026-01-01T00:00:00Z</CreateTime><InvalidationBatch><Paths><Quantity>1</Quantity><Items><Path>/*</Path></Items></Paths><CallerReference>reference</CallerReference></InvalidationBatch></Invalidation>"#,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidation_creation_waits_out_too_many_invalidations_in_progress() {
+        let replay = StaticReplayClient::new(vec![
+            too_many_invalidations_event(),
+            created_invalidation_event(),
+        ]);
+        let state = cloudfront_replay_state(replay.clone());
+        let started = Instant::now();
+
+        let created = create_invalidation(
+            &state,
+            "DISTRIBUTION",
+            &["/*".to_string()],
+            true,
+            "reference",
+            false,
+            started + Duration::from_secs(120),
+        )
+        .await
+        .expect("the retry should create the invalidation")
+        .expect("waiting for completion returns the invalidation");
+
+        assert_eq!(created.invalidation_id, "INVALIDATION");
+        assert_eq!(replay.actual_requests().count(), 2);
+        assert!(started.elapsed() >= INVALIDATION_POLL_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidation_creation_stops_retrying_before_the_work_deadline() {
+        let replay = StaticReplayClient::new(vec![too_many_invalidations_event()]);
+        let state = cloudfront_replay_state(replay.clone());
+
+        let error = match create_invalidation(
+            &state,
+            "DISTRIBUTION",
+            &["/*".to_string()],
+            true,
+            "reference",
+            false,
+            Instant::now() + INVALIDATION_POLL_INTERVAL,
+        )
+        .await
+        {
+            Ok(_) => panic!("a retry that cannot finish before the deadline must not be attempted"),
+            Err(error) => error,
+        };
+
+        assert!(format!("{error:#}").contains("capacity did not free up"));
+        assert_eq!(replay.actual_requests().count(), 1);
     }
 
     #[test]
-    fn invalidation_poll_interval_stays_within_its_jitter_band() {
-        for _ in 0..64 {
-            let interval = poll_interval();
-            assert!(interval >= INVALIDATION_POLL_INTERVAL);
-            assert!(interval <= INVALIDATION_POLL_INTERVAL + INVALIDATION_POLL_JITTER);
+    fn invalidation_poll_interval_progresses_and_stays_within_jitter_band() {
+        for (index, &base_secs) in PROGRESSIVE_POLL_BASE_SECS.iter().enumerate() {
+            let base = Duration::from_secs(base_secs);
+            for _ in 0..16 {
+                let interval = poll_interval(index);
+                assert!(interval >= base);
+                assert!(interval <= base + INVALIDATION_POLL_JITTER);
+            }
         }
+        let steady = poll_interval(99);
+        assert!(steady >= INVALIDATION_POLL_INTERVAL);
+        assert!(steady <= INVALIDATION_POLL_INTERVAL + INVALIDATION_POLL_JITTER);
     }
 }

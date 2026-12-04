@@ -3,22 +3,31 @@ use std::mem::size_of;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use aws_sdk_s3::config::retry::RetryConfig;
-use aws_sdk_s3::error::ProvideErrorMetadata;
-use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::types::{Delete, EncodingType, ObjectIdentifier};
+use futures_util::StreamExt;
 use tokio::time::Instant;
 use tracing::warn;
 
+use crate::aws::AwsError;
+use crate::aws::s3::{
+    DeleteErrorEntry, DeleteObjectTarget, ListObjectsV2Output,
+    contains_xml_1_0_illegal_control_char,
+};
 use crate::deployment::{DeploymentManifest, DeploymentRequest, Filters, PutObjectRetryOptions};
 use crate::diagnostics::DeploymentStats;
-use crate::namespace::{key_is_excluded, namespace_list_prefix, read_bucket_owner_tags};
+use crate::namespace::{
+    BucketOwnerTags, key_is_excluded, namespace_list_prefix, read_bucket_owner_tags,
+};
 use crate::request::strip_destination_prefix;
 use crate::state::AppState;
 
 use super::retry::{RetryCoordinator, RetryDiagnostics, is_retryable_http_status};
 
 const MAX_RETAINED_DELETION_KEY_BYTES: usize = 4 * 1024 * 1024;
+/// `DeleteObjects` accepts at most 1,000 keys per request; smaller concurrent sub-batches
+/// dramatically reduce tail latency on S3 because DELETE requests are free ($0.00) and
+/// fan out across multiple S3 front-end nodes in parallel.
+const DELETE_OBJECTS_MAX_KEYS: usize = 1_000;
+const DELETE_OBJECTS_CONCURRENCY: usize = 16;
 
 pub(super) struct DestinationPlan {
     pub(super) objects: HashMap<String, DestinationObject>,
@@ -127,6 +136,7 @@ pub(super) struct StaleCleanupContext<'a> {
     pub(super) filters: &'a Filters,
     pub(super) manifest: &'a DeploymentManifest,
     pub(super) destination_plan: &'a DestinationPlan,
+    pub(super) preloaded_owner_tags: Option<Result<BucketOwnerTags>>,
     pub(super) stats: &'a DeploymentStats,
     pub(super) work_deadline: Instant,
 }
@@ -200,6 +210,113 @@ async fn delete_namespace(
     .await
 }
 
+/// Fetches the first `ListObjectsV2` page for the destination namespace so `s3::deploy`
+/// can overlap that network RTT with source archive planning.
+pub(super) async fn fetch_first_destination_page(
+    state: &AppState,
+    bucket: &str,
+    list_prefix: Option<&str>,
+) -> Result<Option<ListPage>> {
+    let mut pager = DestinationListPager::new(state, bucket, list_prefix);
+    pager.next_page().await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn plan_destination_with_first_page(
+    state: &AppState,
+    request: &DeploymentRequest,
+    protected_prefix: Option<&str>,
+    previous_cleanup_prefix: Option<&str>,
+    filters: &Filters,
+    manifest: &DeploymentManifest,
+    stats: &DeploymentStats,
+    first_page: Option<ListPage>,
+) -> Result<DestinationPlan> {
+    let list_prefix = namespace_list_prefix(&request.dest_bucket_prefix);
+    let strip_prefix = list_prefix.as_deref().unwrap_or("");
+    let protected_namespace = protected_prefix.and_then(namespace_list_prefix);
+    let previous_cleanup_namespace = previous_cleanup_prefix.and_then(namespace_list_prefix);
+    let mut objects = HashMap::new();
+    let mut listed_objects = 0_u64;
+    let mut current_stale = DeletionCandidates::default();
+    let mut previous_stale = DeletionCandidates::default();
+
+    let Some(first_page) = first_page else {
+        stats.add_destination_objects(0);
+        stats.set_destination_metadata_retained(0);
+        return Ok(DestinationPlan {
+            objects,
+            current_stale,
+            previous_stale,
+        });
+    };
+
+    let first_page_last_key = first_page
+        .contents
+        .last()
+        .and_then(|object| object.key.clone());
+    let first_page_truncated = first_page.is_truncated;
+
+    process_destination_list_page(
+        &first_page,
+        strip_prefix,
+        protected_namespace.as_deref(),
+        previous_cleanup_namespace.as_deref(),
+        filters,
+        manifest,
+        request.delete_stale_objects_on_deployment,
+        stats,
+        &mut listed_objects,
+        &mut objects,
+        &mut current_stale,
+        &mut previous_stale,
+    );
+
+    if first_page_truncated && let Some(cursor) = first_page_last_key {
+        let mut pages = futures_util::stream::select_all(
+            listing_segments_after(list_prefix.as_deref(), manifest, Some(&cursor))
+                .into_iter()
+                .map(|(start_after, upper_bound)| {
+                    DestinationListPager::segment(
+                        state,
+                        &request.dest_bucket_name,
+                        list_prefix.as_deref(),
+                        start_after,
+                        upper_bound,
+                    )
+                    .into_pages()
+                }),
+        );
+
+        while let Some(response) = pages.next().await.transpose()? {
+            process_destination_list_page(
+                &response,
+                strip_prefix,
+                protected_namespace.as_deref(),
+                previous_cleanup_namespace.as_deref(),
+                filters,
+                manifest,
+                request.delete_stale_objects_on_deployment,
+                stats,
+                &mut listed_objects,
+                &mut objects,
+                &mut current_stale,
+                &mut previous_stale,
+            );
+        }
+    }
+
+    stats.add_destination_objects(listed_objects);
+    stats.set_destination_metadata_retained(objects.len() as u64);
+
+    Ok(DestinationPlan {
+        objects,
+        current_stale,
+        previous_stale,
+    })
+}
+
+#[cfg(test)]
 pub(super) async fn plan_destination(
     state: &AppState,
     request: &DeploymentRequest,
@@ -217,47 +334,36 @@ pub(super) async fn plan_destination(
     let mut listed_objects = 0_u64;
     let mut current_stale = DeletionCandidates::default();
     let mut previous_stale = DeletionCandidates::default();
-    let mut pager =
-        DestinationListPager::new(state, &request.dest_bucket_name, list_prefix.as_deref());
+    let mut pages = futures_util::stream::select_all(
+        listing_segments(list_prefix.as_deref(), manifest)
+            .into_iter()
+            .map(|(start_after, upper_bound)| {
+                DestinationListPager::segment(
+                    state,
+                    &request.dest_bucket_name,
+                    list_prefix.as_deref(),
+                    start_after,
+                    upper_bound,
+                )
+                .into_pages()
+            }),
+    );
 
-    while let Some(response) = pager.next_page().await? {
-        stats.record_destination_page_objects(response.contents().len() as u64);
-        listed_objects = listed_objects.saturating_add(response.contents().len() as u64);
-
-        for object in response.contents() {
-            let Some(key) = object.key() else { continue };
-            // One strip and one manifest lookup serve both the current-namespace stale
-            // predicate and the previous-namespace predicate. The previous predicate is
-            // exactly `unplanned_destination_key(key, strip_prefix, None, None, manifest)`
-            // (its protected-namespace and filter arguments are `None`, so it reduces to
-            // `!relative.is_empty() && !manifest.contains_key(relative)`); sharing the
-            // relative key keeps the two checks equivalent to the standalone function.
-            let relative_key = strip_destination_prefix(strip_prefix, key);
-            let current_key_is_stale = record_destination_object(
-                key,
-                &relative_key,
-                object.e_tag(),
-                object.size().and_then(|size| u64::try_from(size).ok()),
-                DestinationRecordContext {
-                    protected_namespace: protected_namespace.as_deref(),
-                    filters,
-                    manifest,
-                    detect_stale_candidates: request.delete_stale_objects_on_deployment,
-                },
-                &mut objects,
-            );
-            if current_key_is_stale {
-                current_stale.retain(key);
-            }
-            if !relative_key.is_empty()
-                && previous_cleanup_namespace
-                    .as_deref()
-                    .is_some_and(|prefix| key.starts_with(prefix))
-                && !manifest.contains_key(&relative_key)
-            {
-                previous_stale.retain(key);
-            }
-        }
+    while let Some(response) = pages.next().await.transpose()? {
+        process_destination_list_page(
+            &response,
+            strip_prefix,
+            protected_namespace.as_deref(),
+            previous_cleanup_namespace.as_deref(),
+            filters,
+            manifest,
+            request.delete_stale_objects_on_deployment,
+            stats,
+            &mut listed_objects,
+            &mut objects,
+            &mut current_stale,
+            &mut previous_stale,
+        );
     }
 
     stats.add_destination_objects(listed_objects);
@@ -268,6 +374,105 @@ pub(super) async fn plan_destination(
         current_stale,
         previous_stale,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_destination_list_page(
+    response: &ListPage,
+    strip_prefix: &str,
+    protected_namespace: Option<&str>,
+    previous_cleanup_namespace: Option<&str>,
+    filters: &Filters,
+    manifest: &DeploymentManifest,
+    detect_stale_candidates: bool,
+    stats: &DeploymentStats,
+    listed_objects: &mut u64,
+    objects: &mut HashMap<String, DestinationObject>,
+    current_stale: &mut DeletionCandidates,
+    previous_stale: &mut DeletionCandidates,
+) {
+    stats.record_destination_page_objects(response.contents.len() as u64);
+    *listed_objects = listed_objects.saturating_add(response.contents.len() as u64);
+
+    for object in &response.contents {
+        let Some(key) = object.key.as_deref() else {
+            continue;
+        };
+        let relative_key = strip_destination_prefix(strip_prefix, key);
+        let current_key_is_stale = record_destination_object(
+            key,
+            relative_key,
+            object.etag.as_deref(),
+            object.size,
+            DestinationRecordContext {
+                protected_namespace,
+                filters,
+                manifest,
+                detect_stale_candidates,
+            },
+            objects,
+        );
+        if current_key_is_stale {
+            current_stale.retain(key);
+        }
+        if !relative_key.is_empty()
+            && previous_cleanup_namespace.is_some_and(|prefix| key.starts_with(prefix))
+            && !manifest.contains_key(relative_key)
+        {
+            previous_stale.retain(key);
+        }
+    }
+}
+
+/// Manifest keys per concurrent listing range; splitting from 1,600+ keys lets multi-page
+/// deployments like `tiny-many` (2,584 keys) list pages 2+ in parallel in 1 RTT.
+const LISTING_SEGMENT_MANIFEST_KEYS: usize = 800;
+const MAX_LISTING_SEGMENTS: usize = 16;
+
+#[cfg(test)]
+fn listing_segments(
+    list_prefix: Option<&str>,
+    manifest: &DeploymentManifest,
+) -> Vec<(Option<String>, Option<String>)> {
+    listing_segments_after(list_prefix, manifest, None)
+}
+
+/// Splits the planning listing into `(start_after, inclusive_upper_bound)` key ranges at
+/// evenly spaced manifest keys after `initial_start_after`.
+fn listing_segments_after(
+    list_prefix: Option<&str>,
+    manifest: &DeploymentManifest,
+    initial_start_after: Option<&str>,
+) -> Vec<(Option<String>, Option<String>)> {
+    let prefix = list_prefix.unwrap_or("");
+    let remaining_keys: Vec<String> = manifest
+        .keys()
+        .map(|relative_key| format!("{prefix}{relative_key}"))
+        .filter(|full_key| initial_start_after.is_none_or(|after| full_key.as_str() > after))
+        .collect();
+    let total = remaining_keys.len();
+    let segments = (total / LISTING_SEGMENT_MANIFEST_KEYS).clamp(1, MAX_LISTING_SEGMENTS);
+    let mut boundaries = if segments > 1 {
+        remaining_keys
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index > 0 && (index * segments) % total < segments)
+            .map(|(_, full_key)| full_key.clone())
+            .take(segments - 1)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    boundaries.dedup();
+
+    let mut ranges = Vec::with_capacity(boundaries.len() + 1);
+    let mut start_after = initial_start_after.map(ToOwned::to_owned);
+    for boundary in boundaries {
+        ranges.push((start_after, Some(boundary.clone())));
+        start_after = Some(boundary);
+    }
+    ranges.push((start_after, None));
+    ranges
 }
 
 pub(super) async fn delete_stale_objects(
@@ -281,6 +486,7 @@ pub(super) async fn delete_stale_objects(
         filters,
         manifest,
         destination_plan,
+        preloaded_owner_tags,
         stats,
         work_deadline,
     } = context;
@@ -289,10 +495,13 @@ pub(super) async fn delete_stale_objects(
     let delete_previous_stale =
         previous_cleanup_prefix.is_some() && destination_plan.previous_stale.has_candidates();
 
-    // Both checks below are against the same destination bucket, so read its ownership tags
-    // once instead of issuing a second GetBucketTagging round trip for the previous prefix.
+    // Reuse the bucket ownership tags already fetched concurrently during planning when
+    // available, avoiding an extra sequential GetBucketTagging round trip.
     let owner_tags = if delete_current_stale || delete_previous_stale {
-        Some(read_bucket_owner_tags(state, &request.dest_bucket_name).await?)
+        match preloaded_owner_tags {
+            Some(result) => Some(result?),
+            None => Some(read_bucket_owner_tags(state, &request.dest_bucket_name).await?),
+        }
     } else {
         None
     };
@@ -552,12 +761,12 @@ where
 
     loop {
         if let Some(stats) = stats {
-            stats.record_destination_page_objects(response.contents().len() as u64);
+            stats.record_destination_page_objects(response.contents.len() as u64);
         }
         let keys_to_delete = response
-            .contents()
+            .contents
             .iter()
-            .filter_map(|object| object.key())
+            .filter_map(|object| object.key.as_deref())
             .filter(|key| should_delete(key))
             .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
@@ -613,20 +822,46 @@ struct DestinationListPager<'a> {
     bucket: &'a str,
     prefix: Option<&'a str>,
     start_after: Option<String>,
+    /// Inclusive last key of a bounded listing range; keys after it belong to the next
+    /// range and are dropped from the page that crosses it.
+    upper_bound: Option<String>,
     finished: bool,
     missing_bucket_is_empty: bool,
 }
 
+pub(super) type ListPage = ListObjectsV2Output;
+
 impl<'a> DestinationListPager<'a> {
     fn new(state: &'a AppState, bucket: &'a str, prefix: Option<&'a str>) -> Self {
+        Self::segment(state, bucket, prefix, None, None)
+    }
+
+    /// Lists only the keys after `start_after` up to and including `upper_bound`.
+    fn segment(
+        state: &'a AppState,
+        bucket: &'a str,
+        prefix: Option<&'a str>,
+        start_after: Option<String>,
+        upper_bound: Option<String>,
+    ) -> Self {
         Self {
             state,
             bucket,
             prefix,
-            start_after: None,
+            start_after,
+            upper_bound,
             finished: false,
             missing_bucket_is_empty: false,
         }
+    }
+
+    fn into_pages(
+        self,
+    ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ListPage>> + Send + 'a>> {
+        Box::pin(futures_util::stream::try_unfold(
+            self,
+            |mut pager| async move { Ok(pager.next_page().await?.map(|page| (page, pager))) },
+        ))
     }
 
     /// Cleanup-listing variant: a missing bucket makes the namespace empty by
@@ -643,21 +878,15 @@ impl<'a> DestinationListPager<'a> {
         !self.finished
     }
 
-    async fn next_page(
-        &mut self,
-    ) -> Result<Option<aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output>> {
+    async fn next_page(&mut self) -> Result<Option<ListPage>> {
         if self.finished {
             return Ok(None);
         }
+        let start_after = self.start_after.take();
         let response = self
             .state
             .destination_s3
-            .list_objects_v2()
-            .bucket(self.bucket)
-            .encoding_type(EncodingType::Url)
-            .set_prefix(self.prefix.map(ToOwned::to_owned))
-            .set_start_after(self.start_after.take())
-            .send()
+            .list_objects_v2(self.bucket, self.prefix, start_after.as_deref(), true)
             .await;
         let mut response = match response {
             Ok(response) => response,
@@ -665,9 +894,6 @@ impl<'a> DestinationListPager<'a> {
                 if self.missing_bucket_is_empty
                     && service_error_code(&error) == Some("NoSuchBucket") =>
             {
-                // A missing bucket makes the namespace empty by definition. Cleanup must
-                // stay non-fatal here (the bucket may already have been removed), but it
-                // must not be silent either.
                 warn!(
                     bucket = self.bucket,
                     "destination bucket does not exist during cleanup listing; treating the namespace as empty"
@@ -685,18 +911,26 @@ impl<'a> DestinationListPager<'a> {
             }
         };
 
-        // The Rust SDK leaves URL-encoded key text untouched. Decode each bounded
-        // page before any predicate or deletion sees it, including the cursor.
-        // A bad key therefore fails the whole page without acting on its siblings.
+        // Decode URL-encoded keys in place before any predicate or deletion sees them.
         let mut last_key = None;
-        for object in response.contents.iter_mut().flatten() {
+        for object in &mut response.contents {
             if let Some(key) = object.key.take() {
                 object.key = Some(decode_destination_key(key)?);
                 last_key = object.key.as_deref();
             }
         }
         let last_key = last_key.map(ToOwned::to_owned);
-        if !response.is_truncated().unwrap_or(false) || last_key.is_none() {
+        let mut reached_upper_bound = false;
+        if let Some(upper_bound) = self.upper_bound.as_deref()
+            && let Some(cut) = response
+                .contents
+                .iter()
+                .position(|object| object.key.as_deref().is_some_and(|key| key > upper_bound))
+        {
+            response.contents.truncate(cut);
+            reached_upper_bound = true;
+        }
+        if reached_upper_bound || !response.is_truncated || last_key.is_none() {
             self.finished = true;
         } else {
             self.start_after = last_key;
@@ -746,6 +980,23 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
+/// Chooses the `DeleteObjects` batch size for a list of `total_keys`.
+///
+/// S3 processes a single large `DeleteObjects` call with limited internal parallelism
+/// (45-259 keys in one call routinely take 600-900 ms), whereas splitting into smaller
+/// concurrent batches fans out across multiple S3 front-end nodes for $0.00 extra cost.
+fn delete_batch_size(total_keys: usize) -> usize {
+    if total_keys <= 16 {
+        total_keys.max(1)
+    } else if total_keys <= DELETE_OBJECTS_MAX_KEYS * 2 {
+        total_keys
+            .div_ceil(DELETE_OBJECTS_CONCURRENCY)
+            .clamp(16, 128)
+    } else {
+        250
+    }
+}
+
 async fn delete_keys_optional_stats(
     state: &AppState,
     bucket: &str,
@@ -755,25 +1006,145 @@ async fn delete_keys_optional_stats(
     retry_coordinator: &RetryCoordinator,
     work_deadline: Instant,
 ) -> Result<u64> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+
+    // Partition keys containing characters forbidden in XML 1.0 (e.g. U+0000..=U+0008,
+    // U+000B, U+000C, U+000E..=U+001F): `DeleteObjects` rejects them with MalformedXML,
+    // while individual `DeleteObject` calls pass the key percent-encoded in the URL path.
+    let (control_keys, xml_safe_keys): (Vec<&String>, Vec<&String>) = keys
+        .iter()
+        .partition(|key| contains_xml_1_0_illegal_control_char(key));
+
     let mut deleted = 0_u64;
-    for chunk in keys.chunks(1000) {
-        let (chunk_deleted, bucket_missing) = delete_key_chunk(
-            state,
-            bucket,
-            chunk,
-            stats,
-            retry,
-            retry_coordinator,
-            work_deadline,
-        )
-        .await?;
-        deleted = deleted.saturating_add(chunk_deleted);
-        if bucket_missing {
-            return Ok(deleted);
+    if !xml_safe_keys.is_empty() {
+        let batch_size = delete_batch_size(xml_safe_keys.len());
+        let owned_batches: Vec<Vec<String>> = xml_safe_keys
+            .chunks(batch_size)
+            .map(|chunk| chunk.iter().map(|key| (*key).clone()).collect())
+            .collect();
+        let mut chunks = futures_util::stream::iter(owned_batches)
+            .map(|chunk| async move {
+                delete_key_chunk(
+                    state,
+                    bucket,
+                    &chunk,
+                    stats,
+                    retry,
+                    retry_coordinator,
+                    work_deadline,
+                )
+                .await
+            })
+            .buffer_unordered(DELETE_OBJECTS_CONCURRENCY);
+        while let Some(result) = chunks.next().await {
+            let (chunk_deleted, bucket_missing) = result?;
+            deleted = deleted.saturating_add(chunk_deleted);
+            if bucket_missing {
+                return Ok(deleted);
+            }
+        }
+    }
+
+    if !control_keys.is_empty() {
+        let mut single_deletes = futures_util::stream::iter(control_keys)
+            .map(|key| {
+                delete_single_key(
+                    state,
+                    bucket,
+                    key.as_str(),
+                    stats,
+                    retry,
+                    retry_coordinator,
+                    work_deadline,
+                )
+            })
+            .buffer_unordered(DELETE_OBJECTS_CONCURRENCY);
+        while let Some(result) = single_deletes.next().await {
+            let (single_deleted, bucket_missing) = result?;
+            deleted = deleted.saturating_add(single_deleted);
+            if bucket_missing {
+                return Ok(deleted);
+            }
         }
     }
 
     Ok(deleted)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn delete_single_key(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+    stats: Option<&DeploymentStats>,
+    retry: &PutObjectRetryOptions,
+    retry_coordinator: &RetryCoordinator,
+    work_deadline: Instant,
+) -> Result<(u64, bool)> {
+    let max_attempts = retry.max_attempts.max(1);
+    for attempt in 1..=max_attempts {
+        if !retry_coordinator
+            .wait_for_throttle_cooldown_before_deadline(
+                &DeleteRetryDiagnostics { stats },
+                work_deadline,
+            )
+            .await
+        {
+            return Err(anyhow!(
+                "destination DeleteObject throttle cooldown reaches or exceeds the deployment work deadline"
+            ));
+        }
+        if let Some(stats) = stats {
+            stats.record_delete_sdk_call(1);
+        }
+        match state.destination_s3.delete_object(bucket, key, None).await {
+            Ok(()) => {
+                if let Some(stats) = stats {
+                    stats.record_delete_response(1, 0);
+                }
+                return Ok((1, false));
+            }
+            Err(error) if service_error_code(&error) == Some("NoSuchBucket") => {
+                warn!(
+                    bucket,
+                    "destination bucket does not exist during cleanup deletion; treating the requested object as deleted"
+                );
+                if let Some(stats) = stats {
+                    stats.record_delete_no_such_bucket(1);
+                }
+                return Ok((0, true));
+            }
+            Err(error) => {
+                if let Some(stats) = stats {
+                    stats.record_delete_failure(1);
+                }
+                let throttled =
+                    service_error_code(&error).is_some_and(crate::util::is_throttle_error_code);
+                if is_retryable_delete_error(&error) && attempt < max_attempts {
+                    if !wait_for_delete_retry_before_deadline(
+                        retry_coordinator,
+                        retry,
+                        attempt,
+                        throttled,
+                        work_deadline,
+                        stats,
+                    )
+                    .await
+                    {
+                        return Err(error).with_context(|| {
+                            "not retrying destination DeleteObject because its retry wait reaches or exceeds the deployment work deadline"
+                        });
+                    }
+                    continue;
+                }
+                return Err(error)
+                    .with_context(|| format!("failed to delete object from bucket {bucket}"));
+            }
+        }
+    }
+    Err(anyhow!("failed to delete object from bucket {bucket}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -803,53 +1174,40 @@ async fn delete_key_chunk(
             ));
         }
 
-        // Keep the immediate attempt set available until the request resolves. The
-        // SDK request still owns its key strings, while `pending` borrows the chunk so
-        // a request-level retry cannot accidentally restore already-deleted keys.
         let requested = pending.len();
         if let Some(stats) = stats {
             stats.record_delete_sdk_call(requested as u64);
         }
-        let objects = pending
+        let objects: Vec<DeleteObjectTarget<'_>> = pending
             .iter()
-            .map(|key| ObjectIdentifier::builder().key(*key).build())
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let delete = Delete::builder()
-            .set_objects(Some(objects))
-            .quiet(true)
-            .build()?;
+            .map(|key| DeleteObjectTarget { key, etag: None })
+            .collect();
 
-        let response = state
-            .destination_s3
-            .delete_objects()
-            .bucket(bucket)
-            .delete(delete)
-            .customize()
-            .config_override(
-                aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()),
-            )
-            .send()
-            .await;
+        let response = state.destination_s3.delete_objects(bucket, &objects).await;
 
         match response {
             Ok(response) => {
                 let (inferred_deleted, unconfirmed) =
-                    inferred_delete_counts(requested as u64, response.errors().len() as u64);
+                    inferred_delete_counts(requested as u64, response.errors.len() as u64);
                 if let Some(stats) = stats {
                     stats.record_delete_response(inferred_deleted, unconfirmed);
                 }
                 deleted = deleted.saturating_add(inferred_deleted);
-                if response.errors().is_empty() {
+                if response.errors.is_empty() {
                     return Ok((deleted, false));
                 }
 
-                let retryable = response.errors().iter().all(|error| {
-                    error.code().is_some_and(is_retryable_delete_service_code)
-                        && error.key().is_some()
-                });
-                let throttled = response.errors().iter().any(|error| {
+                let retryable = response.errors.iter().all(|error| {
                     error
-                        .code()
+                        .code
+                        .as_deref()
+                        .is_some_and(is_retryable_delete_service_code)
+                        && error.key.is_some()
+                });
+                let throttled = response.errors.iter().any(|error| {
+                    error
+                        .code
+                        .as_deref()
                         .is_some_and(crate::util::is_throttle_error_code)
                 });
                 if retryable && attempt < max_attempts {
@@ -863,14 +1221,14 @@ async fn delete_key_chunk(
                     )
                     .await
                     {
-                        return Err(partial_delete_error(bucket, response.errors())).context(
+                        return Err(partial_delete_error(bucket, &response.errors)).context(
                             "not retrying destination DeleteObjects because its retry wait reaches or exceeds the deployment work deadline",
                         );
                     }
                     let failed_keys = response
-                        .errors()
+                        .errors
                         .iter()
-                        .filter_map(|error| error.key())
+                        .filter_map(|error| error.key.as_deref())
                         .collect::<HashSet<_>>();
                     pending.retain(|key| failed_keys.contains(*key));
                     warn!(
@@ -881,7 +1239,7 @@ async fn delete_key_chunk(
                     );
                     continue;
                 }
-                return Err(partial_delete_error(bucket, response.errors()));
+                return Err(partial_delete_error(bucket, &response.errors));
             }
             Err(error) if service_error_code(&error) == Some("NoSuchBucket") => {
                 warn!(
@@ -931,13 +1289,13 @@ async fn delete_key_chunk(
     Err(anyhow!("failed to delete objects from bucket {bucket}"))
 }
 
-fn partial_delete_error(bucket: &str, errors: &[aws_sdk_s3::types::Error]) -> anyhow::Error {
+fn partial_delete_error(bucket: &str, errors: &[DeleteErrorEntry]) -> anyhow::Error {
     let details = errors
         .iter()
         .map(|error| {
-            let key = error.key().unwrap_or("<unknown-key>");
-            let code = error.code().unwrap_or("<unknown-code>");
-            let message = error.message().unwrap_or("<no-message>");
+            let key = error.key.as_deref().unwrap_or("<unknown-key>");
+            let code = error.code.as_deref().unwrap_or("<unknown-code>");
+            let message = error.message.as_deref().unwrap_or("<no-message>");
             format!("{key}: {code} ({message})")
         })
         .collect::<Vec<_>>()
@@ -953,23 +1311,17 @@ fn is_retryable_delete_service_code(code: &str) -> bool {
         )
 }
 
-fn is_retryable_delete_error<E: ProvideErrorMetadata>(error: &SdkError<E>) -> bool {
+fn is_retryable_delete_error(error: &AwsError) -> bool {
     match error {
-        SdkError::ServiceError(service) => {
-            let status = service.raw().status().as_u16();
-            is_retryable_http_status(status)
-                || service
-                    .err()
-                    .code()
+        AwsError::ServiceError { status, code, .. } => {
+            is_retryable_http_status(*status)
+                || code
+                    .as_deref()
                     .is_some_and(is_retryable_delete_service_code)
         }
-        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => true,
-        SdkError::ResponseError(response) => {
-            let status = response.raw().status().as_u16();
-            is_retryable_http_status(status)
-        }
-        SdkError::ConstructionFailure(_) => false,
-        _ => false,
+        AwsError::TimeoutError(_) | AwsError::DispatchFailure { .. } => true,
+        AwsError::ResponseError { status, .. } => is_retryable_http_status(*status),
+        AwsError::ConstructionFailure(_) => false,
     }
 }
 
@@ -1063,13 +1415,8 @@ pub(super) fn normalize_etag(etag: &str) -> Option<String> {
     }
 }
 
-fn service_error_code<E>(error: &aws_sdk_s3::error::SdkError<E>) -> Option<&str>
-where
-    E: ProvideErrorMetadata,
-{
-    error
-        .as_service_error()
-        .and_then(ProvideErrorMetadata::code)
+fn service_error_code(error: &AwsError) -> Option<&str> {
+    error.service_code()
 }
 
 /// Records one listed destination object and reports whether it is a stale candidate
@@ -1140,14 +1487,14 @@ fn record_destination_object_original(
     if relative_key.is_empty() {
         return false;
     }
-    if !context.manifest.contains_key(&relative_key) {
+    if !context.manifest.contains_key(relative_key) {
         return context.detect_stale_candidates
             && !key_is_excluded(key, context.protected_namespace)
-            && context.filters.should_include(&relative_key);
+            && context.filters.should_include(relative_key);
     }
 
     objects.insert(
-        relative_key,
+        relative_key.to_owned(),
         DestinationObject {
             etag: etag.and_then(normalize_etag),
             size,
@@ -1166,8 +1513,8 @@ fn unplanned_destination_key(
     let relative_key = strip_destination_prefix(strip_prefix, key);
     !relative_key.is_empty()
         && !key_is_excluded(key, protected_namespace)
-        && !manifest.contains_key(&relative_key)
-        && filters.is_none_or(|filters| filters.should_include(&relative_key))
+        && !manifest.contains_key(relative_key)
+        && filters.is_none_or(|filters| filters.should_include(relative_key))
 }
 
 #[cfg(test)]
@@ -1177,11 +1524,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use aws_sdk_s3::primitives::SdkBody;
-    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
     use http::{Request, Response};
     use tracing_subscriber::fmt::MakeWriter;
     use tracing_subscriber::layer::SubscriberExt;
+
+    use crate::aws::{HttpBody, HttpClient, RecordedRequest, ReplayEvent, StaticReplayClient};
 
     use super::{
         DeletionCandidates, DestinationObject, DestinationPlan, DestinationRecordContext,
@@ -1240,12 +1587,10 @@ mod tests {
             let state = replay_app_state(replay.clone());
             let page = state
                 .destination_s3
-                .list_objects_v2()
-                .bucket("destination")
-                .send()
+                .list_objects_v2("destination", None, None, false)
                 .await
                 .unwrap();
-            assert_eq!(page.contents()[0].key(), Some(original));
+            assert_eq!(page.contents[0].key.as_deref(), Some(original));
             assert!(
                 !replay
                     .actual_requests()
@@ -1259,9 +1604,7 @@ mod tests {
         let state = replay_app_state(replay.clone());
         state
             .destination_s3
-            .list_objects_v2()
-            .bucket("destination")
-            .send()
+            .list_objects_v2("destination", None, None, false)
             .await
             .expect_err("literal XML control must fail parsing");
         assert_eq!(replay.actual_requests().count(), 1);
@@ -1271,13 +1614,10 @@ mod tests {
         let state = replay_app_state(replay);
         let page = state
             .destination_s3
-            .list_objects_v2()
-            .bucket("destination")
-            .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-            .send()
+            .list_objects_v2("destination", None, None, true)
             .await
             .unwrap();
-        assert_eq!(page.contents()[0].key(), Some(encoded));
+        assert_eq!(page.contents[0].key.as_deref(), Some(encoded));
     }
 
     #[tokio::test]
@@ -1303,9 +1643,9 @@ mod tests {
         let first = pager.next_page().await.unwrap().unwrap();
         assert_eq!(
             first
-                .contents()
+                .contents
                 .iter()
-                .filter_map(|object| object.key())
+                .filter_map(|object| object.key.as_deref())
                 .collect::<Vec<_>>(),
             [
                 "site/a\rb.txt",
@@ -1318,9 +1658,9 @@ mod tests {
         let second = pager.next_page().await.unwrap().unwrap();
         assert_eq!(
             second
-                .contents()
+                .contents
                 .iter()
-                .filter_map(|object| object.key())
+                .filter_map(|object| object.key.as_deref())
                 .collect::<Vec<_>>(),
             ["site/plus+sign.txt", "site/日本語.txt", "site/a&<>\"'.txt"]
         );
@@ -1569,7 +1909,7 @@ mod tests {
                 let relative_key = strip_destination_prefix("site/", key);
                 if record_destination_object(
                     key,
-                    &relative_key,
+                    relative_key,
                     Some("\"etag\""),
                     Some(1),
                     context(detect),
@@ -1579,7 +1919,7 @@ mod tests {
                 }
                 if !relative_key.is_empty()
                     && previous_namespace.is_some_and(|prefix| key.starts_with(prefix))
-                    && !manifest.contains_key(&relative_key)
+                    && !manifest.contains_key(relative_key)
                 {
                     fused_previous.retain(key);
                 }
@@ -1670,7 +2010,7 @@ mod tests {
                     let relative_key = strip_destination_prefix("site/", key);
                     if record_destination_object(
                         key,
-                        &relative_key,
+                        relative_key,
                         Some("\"abc\""),
                         Some(1),
                         DestinationRecordContext {
@@ -2012,8 +2352,8 @@ mod tests {
 
         assert_eq!(deleted, (2, false));
         let requests = replay.actual_requests().collect::<Vec<_>>();
-        let first_body = request_body(requests[0]);
-        let second_body = request_body(requests[1]);
+        let first_body = request_body(&requests[0]);
+        let second_body = request_body(&requests[1]);
         assert!(first_body.contains("site/done.txt"));
         assert!(first_body.contains("site/retry.txt"));
         assert!(!second_body.contains("site/done.txt"));
@@ -2046,7 +2386,7 @@ mod tests {
         assert_eq!(deleted, (2, false));
         let request_bodies = replay
             .actual_requests()
-            .map(request_body)
+            .map(|request| request_body(&request))
             .collect::<Vec<_>>();
         assert_eq!(request_bodies.len(), 3);
         assert!(request_bodies[0].contains("site/done.txt"));
@@ -2223,7 +2563,7 @@ mod tests {
 
         let has_stale_candidate = record_destination_object(
             "site/old.txt",
-            &strip_destination_prefix("site/", "site/old.txt"),
+            strip_destination_prefix("site/", "site/old.txt"),
             Some("\"ABC123\""),
             Some(10),
             DestinationRecordContext {
@@ -2264,7 +2604,7 @@ mod tests {
 
         let has_stale_candidate = record_destination_object(
             "site//index.html",
-            &strip_destination_prefix("site/", "site//index.html"),
+            strip_destination_prefix("site/", "site//index.html"),
             Some("\"alias-etag\""),
             Some(10),
             DestinationRecordContext {
@@ -2344,7 +2684,7 @@ mod tests {
 
         let manifest_key_is_stale = record_destination_object(
             "site/keep.txt",
-            &strip_destination_prefix("site/", "site/keep.txt"),
+            strip_destination_prefix("site/", "site/keep.txt"),
             None,
             Some(1),
             DestinationRecordContext {
@@ -2357,7 +2697,7 @@ mod tests {
         );
         let excluded_key_is_stale = record_destination_object(
             "site/debug.map",
-            &strip_destination_prefix("site/", "site/debug.map"),
+            strip_destination_prefix("site/", "site/debug.map"),
             None,
             Some(1),
             DestinationRecordContext {
@@ -2395,7 +2735,7 @@ mod tests {
 
         let has_stale_candidate = record_destination_object(
             "site/",
-            &strip_destination_prefix("site/", "site/"),
+            strip_destination_prefix("site/", "site/"),
             None,
             None,
             DestinationRecordContext {
@@ -2419,7 +2759,7 @@ mod tests {
 
         let has_stale_candidate = record_destination_object(
             "site/old.txt",
-            &strip_destination_prefix("site/", "site/old.txt"),
+            strip_destination_prefix("site/", "site/old.txt"),
             None,
             Some(1),
             DestinationRecordContext {
@@ -2490,12 +2830,12 @@ mod tests {
         ReplayEvent::new(
             Request::builder()
                 .uri("https://s3.test/expected")
-                .body(SdkBody::empty())
+                .body(HttpBody::empty())
                 .unwrap(),
             Response::builder()
                 .status(status)
                 .header("content-type", "application/xml")
-                .body(SdkBody::from(body.into()))
+                .body(HttpBody::from(body.into()))
                 .unwrap(),
         )
     }
@@ -2554,7 +2894,179 @@ mod tests {
         )
     }
 
-    fn request_body(request: &aws_sdk_s3::config::http::HttpRequest) -> String {
-        String::from_utf8_lossy(request.body().bytes().unwrap_or_default()).into_owned()
+    /// A bucket listing that honours `prefix` and `start-after` and pages by 1,000
+    /// keys, recording each request's `start-after`.
+    fn listing_state(
+        keys: Arc<Vec<String>>,
+        start_afters: Arc<Mutex<Vec<Option<String>>>>,
+    ) -> AppState {
+        let http = HttpClient::from_handler(move |request| {
+            let uri_str = request.uri();
+            let query = uri_str.split_once('?').map_or("", |(_, q)| q);
+            let parameter = |name: &str| {
+                query.split('&').find_map(|pair| {
+                    let (key, value) = pair.split_once('=')?;
+                    (key == name).then(|| urlencoding::decode(value).unwrap().into_owned())
+                })
+            };
+            let prefix = parameter("prefix").unwrap_or_default();
+            let start_after = parameter("start-after");
+            start_afters.lock().unwrap().push(start_after.clone());
+            let mut matching = keys
+                .iter()
+                .filter(|key| key.starts_with(&prefix))
+                .filter(|key| {
+                    start_after
+                        .as_deref()
+                        .is_none_or(|after| key.as_str() > after)
+                });
+            let page = matching.by_ref().take(1000).collect::<Vec<_>>();
+            let truncated = matching.next().is_some();
+            let contents = page
+                .iter()
+                .map(|key| {
+                    format!("<Contents><Key>{key}</Key><ETag>&quot;e&quot;</ETag><Size>1</Size></Contents>")
+                })
+                .collect::<String>();
+            Response::builder()
+                .status(200)
+                .body(HttpBody::from(format!(
+                    "<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>{truncated}</IsTruncated>{contents}</ListBucketResult>"
+                )))
+                .unwrap()
+        });
+        crate::state::test_app_state_with_http(http)
+    }
+
+    #[tokio::test]
+    async fn a_large_namespace_is_listed_as_concurrent_ranges_with_the_same_result() {
+        const MANIFEST_KEYS: usize = 5_000;
+        let mut manifest = DeploymentManifest::new();
+        for index in 0..MANIFEST_KEYS {
+            let relative_key = format!("k{index:05}");
+            manifest.insert(
+                relative_key.clone(),
+                PlannedObject {
+                    relative_key,
+                    expected_etag: None,
+                    action: PlannedAction::CopyObject {
+                        source_index: 0,
+                        size: Some(1),
+                    },
+                },
+            );
+        }
+        // Every third manifest key is already deployed, every seventh index also has a
+        // stale neighbour, and keys outside the namespace must never be listed.
+        let mut bucket = vec!["other/k00001".to_string(), "sitf".to_string()];
+        let mut expected_stale = Vec::new();
+        for index in 0..MANIFEST_KEYS {
+            if index % 3 == 0 {
+                bucket.push(format!("site/k{index:05}"));
+            }
+            if index % 7 == 0 {
+                let stale = format!("site/k{index:05}-stale");
+                bucket.push(stale.clone());
+                expected_stale.push(stale);
+            }
+        }
+        bucket.push("site/zzz-stale".to_string());
+        expected_stale.push("site/zzz-stale".to_string());
+        bucket.sort();
+        let start_afters = Arc::new(Mutex::new(Vec::new()));
+        let state = listing_state(Arc::new(bucket), Arc::clone(&start_afters));
+        let request = DeploymentRequest::for_test();
+        let stats = DeploymentStats::default();
+        let filters = compile_filters(&[], &[]).unwrap();
+
+        let plan =
+            super::plan_destination(&state, &request, None, None, &filters, &manifest, &stats)
+                .await
+                .expect("segmented listing succeeds");
+
+        assert_eq!(plan.objects.len(), MANIFEST_KEYS.div_ceil(3));
+        assert!(
+            plan.objects
+                .keys()
+                .all(|key| key[1..].parse::<usize>().unwrap() % 3 == 0)
+        );
+        let mut stale = plan.current_stale.keys().unwrap().to_vec();
+        stale.sort();
+        assert_eq!(stale, expected_stale);
+        assert!(plan.previous_stale.keys().unwrap().is_empty());
+        let start_afters = start_afters.lock().unwrap();
+        assert!(
+            start_afters.iter().any(|after| after.is_some()),
+            "multiple segmented ranges must start after manifest boundaries: {start_afters:?}"
+        );
+        assert!(
+            start_afters.len() > (MANIFEST_KEYS.div_ceil(3) + expected_stale.len()).div_ceil(1000),
+            "ranges are listed separately"
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_keys_beyond_one_request_are_deleted_in_concurrent_chunks() {
+        let keys = (0..2_500)
+            .map(|index| format!("site/stale-{index:04}"))
+            .collect::<Vec<_>>();
+        // 2,500 keys split into 10 concurrent sub-batches of 250 keys each.
+        let replay = StaticReplayClient::new((0..10).map(|_| delete_success_event()).collect());
+        let state = replay_app_state(replay.clone());
+        let stats = DeploymentStats::default();
+
+        let deleted = super::delete_keys_optional_stats(
+            &state,
+            "destination",
+            &keys,
+            Some(&stats),
+            &retry_options(1, 0),
+            &RetryCoordinator::new(),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .expect("chunked delete succeeds");
+
+        assert_eq!(deleted, 2_500);
+        let requested = replay
+            .actual_requests()
+            .map(|request| request_body(&request).matches("<Key>").count())
+            .collect::<Vec<_>>();
+        assert_eq!(requested, vec![250; 10]);
+    }
+
+    #[test]
+    fn listing_segments_partition_at_manifest_boundaries() {
+        let mut manifest = DeploymentManifest::new();
+        for index in 0..1_600 {
+            let relative_key = format!("k{index:04}");
+            manifest.insert(
+                relative_key.clone(),
+                PlannedObject {
+                    relative_key,
+                    expected_etag: None,
+                    action: PlannedAction::CopyObject {
+                        source_index: 0,
+                        size: Some(1),
+                    },
+                },
+            );
+        }
+        assert_eq!(
+            super::listing_segments(Some("site/"), &manifest),
+            vec![
+                (None, Some("site/k0800".to_string())),
+                (Some("site/k0800".to_string()), None),
+            ]
+        );
+        manifest.retain(|key, _| key.as_str() < "k0799");
+        assert_eq!(
+            super::listing_segments(Some("site/"), &manifest),
+            vec![(None, None)]
+        );
+    }
+
+    fn request_body(request: &RecordedRequest) -> String {
+        String::from_utf8_lossy(request.body_bytes()).into_owned()
     }
 }

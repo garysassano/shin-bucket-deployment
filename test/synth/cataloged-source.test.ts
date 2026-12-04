@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
   App,
   AssetHashType,
@@ -37,6 +37,12 @@ import {
   overrideCatalogedSourceFileSystemForTesting,
 } from "../../src/cataloged-source";
 import { testLocalProviderBuild } from "../support/bundling";
+import {
+  type ParsedZipEntry,
+  readZipEntries,
+  readZipEntryBuffer,
+  readZipEntryText,
+} from "../support/zip-reader";
 
 const SCRATCH_PREFIX = "shin-bucket-deployment-catalog-";
 
@@ -54,7 +60,8 @@ interface SynthesizedCatalog {
   readonly stack: Stack;
   readonly assemblyDirectory: string;
   readonly outdir: string;
-  readonly catalogDirectory: string;
+  readonly archivePath: string;
+  readonly archiveEntries: ParsedZipEntry[];
   readonly catalog: string;
   readonly catalogSha256: string;
   readonly assetHash: string;
@@ -145,24 +152,33 @@ function synthesizeCatalog(
   ) as { files?: Record<string, ManifestAsset> };
   const manifestAssetEntry = Object.entries(manifest.files ?? {}).find(([, asset]) => {
     const path = asset.source?.path;
-    return (
-      asset.source?.packaging === "zip" &&
-      path !== undefined &&
-      existsSync(join(assembly.directory, path, ".shin", "catalog.v1.json"))
-    );
+    if (asset.source?.packaging !== "file" || path === undefined || !path.endsWith(".zip")) {
+      return false;
+    }
+    const candidatePath = join(assembly.directory, path);
+    if (!existsSync(candidatePath)) {
+      return false;
+    }
+    return readZipEntryText(candidatePath, ".shin/catalog.v1.json") !== undefined;
   });
   const [assetHash, manifestAsset] = manifestAssetEntry ?? [];
   if (!assetHash || !manifestAsset?.source?.path) {
     throw new Error("Cataloged directory asset not found");
   }
-  const catalogDirectory = join(assembly.directory, manifestAsset.source.path);
-  const catalog = readFileSync(join(catalogDirectory, ".shin", "catalog.v1.json"), "utf8");
+  const archivePath = join(assembly.directory, manifestAsset.source.path);
+  const archiveEntries = readZipEntries(archivePath);
+  const catalogEntry = archiveEntries.find((entry) => entry.name === ".shin/catalog.v1.json");
+  if (!catalogEntry) {
+    throw new Error("Catalog entry missing from staged archive");
+  }
+  const catalog = catalogEntry.data.toString("utf8");
   return {
     app,
     stack,
     assemblyDirectory: assembly.directory,
     outdir,
-    catalogDirectory,
+    archivePath,
+    archiveEntries,
     catalog,
     catalogSha256: createHash("sha256").update(catalog).digest("hex"),
     assetHash,
@@ -176,10 +192,6 @@ function catalogEntries(synthesized: SynthesizedCatalog): Array<{
   md5: string;
 }> {
   return JSON.parse(synthesized.catalog).entries;
-}
-
-function linkError(code: string): NodeJS.ErrnoException {
-  return Object.assign(new Error(`link failed: ${code}`), { code });
 }
 
 function childMaxRssKb(sourceDirectory: string): number {
@@ -226,7 +238,7 @@ describe("cataloged directory assets", () => {
     expect(synthesized.catalog).toBe(
       '{"version":1,"entries":[{"path":"a.txt","size":5,"md5":"5d41402abc4b2a76b9719d911017c592"},{"path":"z.txt","size":1,"md5":"fbade9e36a3f36d3d676c1b808451dd7"},{"path":"ä.txt","size":7,"md5":"8ab3b19e134f01fbaf94b8e15f3df090"}]}',
     );
-    expect(synthesized.manifestAsset.source?.packaging).toBe("zip");
+    expect(synthesized.manifestAsset.source?.packaging).toBe("file");
     expect(customResourceProperties(synthesized.stack).SourceCatalogs).toEqual([
       { Version: 1, Sha256: synthesized.catalogSha256 },
     ]);
@@ -315,7 +327,7 @@ describe("cataloged directory assets", () => {
       "ignored/keep.txt",
       "keep.txt",
     ]);
-    expect(existsSync(join(glob.catalogDirectory, ".shin", "catalog.v1.json"))).toBe(true);
+    expect(glob.archiveEntries.at(-1)?.name).toBe(".shin/catalog.v1.json");
 
     for (const ignoreMode of [IgnoreMode.GIT, IgnoreMode.DOCKER]) {
       const synthesized = synthesizeCatalog(source, {
@@ -356,31 +368,28 @@ describe("cataloged directory assets", () => {
     }
   });
 
-  test("falls back from allowed hard-link errors and propagates unexpected errors", () => {
-    const source = writeFixture({ "index.html": "ok" });
-    restoreFileSystem = overrideCatalogedSourceFileSystemForTesting({
-      linkSync: () => {
-        throw linkError("EXDEV");
-      },
+  test("places catalog last and stores incompressible media uncompressed while deflating text", () => {
+    const source = writeFixture({
+      "app.js": "console.log('hello world');\n".repeat(40),
+      "hero.webp": Buffer.alloc(4096, 0x42),
+      "tiny.txt": "ok",
     });
 
-    const copied = synthesizeCatalog(source);
-    expect(catalogEntries(copied)).toEqual([
-      { path: "index.html", size: 2, md5: "444bcb3a3fcf8389296c49467f27e1d6" },
+    const synthesized = synthesizeCatalog(source);
+    expect(synthesized.archiveEntries.map((entry) => entry.name)).toEqual([
+      "app.js",
+      "hero.webp",
+      "tiny.txt",
+      ".shin/catalog.v1.json",
     ]);
-    restoreFileSystem();
-    restoreFileSystem = undefined;
-
-    const unexpected = linkError("EIO");
-    restoreFileSystem = overrideCatalogedSourceFileSystemForTesting({
-      linkSync: (sourcePath) => {
-        if (String(sourcePath).includes("shin-catalog-fixture-")) {
-          throw unexpected;
-        }
-        throw unexpected;
-      },
-    });
-    expect(() => synthesizeCatalog(source)).toThrow(unexpected);
+    const byName = new Map(synthesized.archiveEntries.map((entry) => [entry.name, entry]));
+    expect(byName.get("app.js")?.method).toBe(8);
+    expect(byName.get("hero.webp")?.method).toBe(0);
+    expect(byName.get("tiny.txt")?.method).toBe(0);
+    expect(byName.get("app.js")?.data.toString("utf8")).toBe(
+      "console.log('hello world');\n".repeat(40),
+    );
+    expect(byName.get("hero.webp")?.data.equals(Buffer.alloc(4096, 0x42))).toBe(true);
   });
 
   test("detects a source file changing while it is hashed", () => {
@@ -433,47 +442,37 @@ describe("cataloged directory assets", () => {
 
   test("reuses a deterministic staging directory across binds and refreshes it", () => {
     const source = writeFixture({ "index.html": "ok" });
-    const linkedDestinations: string[] = [];
-    const originalLink = require("node:fs").linkSync as typeof import("node:fs").linkSync;
+    const stagedDirectories: string[] = [];
+    const originalRemove = require("node:fs").rmSync as typeof import("node:fs").rmSync;
     restoreFileSystem = overrideCatalogedSourceFileSystemForTesting({
-      linkSync: (from, to) => {
-        linkedDestinations.push(String(to));
-        return originalLink(from, to);
+      rmSync: (path, options) => {
+        const text = String(path);
+        if (text.includes(SCRATCH_PREFIX)) {
+          stagedDirectories.push(text);
+        }
+        return originalRemove(path, options);
       },
     });
 
     const first = synthesizeCatalog(source);
-    const firstBindLinks = linkedDestinations.length;
-    expect(firstBindLinks).toBeGreaterThan(0);
-    const firstDestination = linkedDestinations[0];
-    if (firstDestination === undefined) {
-      throw new Error("expected at least one cataloged link destination");
-    }
-    const stagingDirectory = dirname(firstDestination);
+    expect(stagedDirectories.length).toBeGreaterThanOrEqual(2);
+    const stagingDirectory = stagedDirectories[0] as string;
     expect(existsSync(catalogedSourceStagingDirectory(source))).toBe(false);
 
     // A second bind of the same source lands in the same staging directory, so
-    // CDK's process-global AssetStaging cache can hit instead of re-walking,
-    // re-hashing, and re-copying the tree.
+    // CDK's process-global AssetStaging cache can hit instead of re-staging.
     const second = synthesizeCatalog(source);
     expect(second.assetHash).toBe(first.assetHash);
     expect(second.manifestAsset.source?.path).toBe(first.manifestAsset.source?.path);
     expect(Template.fromStack(second.stack).toJSON()).toEqual(
       Template.fromStack(first.stack).toJSON(),
     );
-    expect(linkedDestinations.length).toBe(2 * firstBindLinks);
-    for (const destination of linkedDestinations.slice(firstBindLinks)) {
-      expect(dirname(destination)).toBe(stagingDirectory);
-    }
+    expect(stagedDirectories.every((dir) => dir === stagingDirectory)).toBe(true);
     expect(existsSync(catalogedSourceStagingDirectory(source))).toBe(false);
 
     // A different source gets its own staging directory.
     synthesizeCatalog(writeFixture({ "other.html": "other" }));
-    const lastDestination = linkedDestinations.at(-1);
-    if (lastDestination === undefined) {
-      throw new Error("expected at least one cataloged link destination");
-    }
-    expect(dirname(lastDestination)).not.toBe(stagingDirectory);
+    expect(stagedDirectories.at(-1)).not.toBe(stagingDirectory);
 
     restoreFileSystem();
     restoreFileSystem = undefined;
@@ -507,9 +506,10 @@ describe("cataloged directory assets", () => {
     const catalogedAssets = Object.entries(manifest.files ?? {}).filter(([, asset]) => {
       const path = asset.source?.path;
       return (
-        asset.source?.packaging === "zip" &&
+        asset.source?.packaging === "file" &&
         path !== undefined &&
-        existsSync(join(outdir, path, ".shin", "catalog.v1.json"))
+        path.endsWith(".zip") &&
+        readZipEntryText(join(outdir, path), ".shin/catalog.v1.json") !== undefined
       );
     });
     expect(catalogedAssets).toHaveLength(2);
@@ -745,6 +745,10 @@ describe("cataloged directory assets", () => {
       // Read the colliding entry from each staged ZIP input in the emitted order.
       const bodies = (properties.SourceObjectKeys as string[]).map((key) => {
         const asset = manifest.files[key.replace(/\.zip$/, "")];
+        if (embeddedCatalog) {
+          expect(asset?.source?.packaging).toBe("file");
+          return readZipEntryText(join(outdir, asset?.source?.path as string), "overlap.txt");
+        }
         expect(asset?.source?.packaging).toBe("zip");
         return readFileSync(join(outdir, asset?.source?.path as string, "overlap.txt"), "utf8");
       });
@@ -755,9 +759,13 @@ describe("cataloged directory assets", () => {
       if (embeddedCatalog) {
         const catalogs = (properties.SourceObjectKeys as string[]).map((key) => {
           const asset = manifest.files[key.replace(/\.zip$/, "")];
-          const catalog = readFileSync(
-            join(outdir, asset?.source?.path as string, ".shin/catalog.v1.json"),
+          const catalog = readZipEntryBuffer(
+            join(outdir, asset?.source?.path as string),
+            ".shin/catalog.v1.json",
           );
+          if (!catalog) {
+            throw new Error("Missing catalog entry in staged archive");
+          }
           return { Version: 1, Sha256: createHash("sha256").update(catalog).digest("hex") };
         });
         expect(properties.SourceCatalogs).toEqual(catalogs);
@@ -940,7 +948,7 @@ describe("cataloged directory assets", () => {
       expect.objectContaining({
         deployTime: true,
         displayName: "public display name",
-        packaging: "zip",
+        packaging: "file",
         sourceHash: "92bed59fe2ca72bc089045963143d403c710a3b4dcda487a7131e150613e04ca",
       }),
     );

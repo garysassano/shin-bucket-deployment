@@ -5,36 +5,36 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use aws_sdk_s3::Client as S3Client;
-use aws_sdk_s3::config::RequestChecksumCalculation;
-use aws_sdk_s3::config::retry::RetryConfig;
-use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use crc32fast::Hasher as Crc32Hasher;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use md5::{Digest as Md5Digest, Md5};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::Instant;
 
+use crate::aws::s3::{PutObjectInput, PutObjectOutput, crc32_to_base64, md5_hex_to_base64};
+use crate::aws::{HttpBody, S3Client};
 use crate::deadline::TaskDrainBudget;
 use crate::deployment::{DeploymentRequest, PutObjectRetryOptions, SourceArchive};
 use crate::diagnostics::{DeploymentStats, SourceFetchPhase, TransferFetchStats};
 use crate::replace::MarkerReplacements;
 use crate::state::AppState;
-use crate::util::{MAX_DIAGNOSTIC_VALUE_BYTES, finalize_digest, sanitize_diagnostic};
+use crate::util::{MAX_DIAGNOSTIC_VALUE_BYTES, finalize_digest, lower_hex, sanitize_diagnostic};
 
 use super::super::archive::block_store::{
     SourceAttemptSnapshot, SourceBlockOptions, SourceBlockStore,
 };
 use super::super::archive::budget::SourceByteBudget;
 use super::super::archive::entry::{
-    MarkerBodyContext, UploadBodyState, marker_zip_entry_body, plan_marker_zip_entry_spooled,
+    MarkerBodyContext, SMALL_ENTRY_SYNC_DECODE_MAX_BYTES, UploadBodyState,
+    decode_small_zip_entry_sync, marker_zip_entry_body, plan_marker_zip_entry_spooled,
     validate_zip_entry_output, validate_zip_entry_size_not_exceeded, zip_entry_body,
     zip_entry_reader,
 };
-use super::super::content_type::apply_put_content_type;
+use super::super::content_type::resolved_content_type;
 use super::super::destination::{
     DestinationObject, DestinationWritePrecondition, destination_md5_and_size_match,
-    destination_write_precondition,
+    destination_write_precondition, normalize_etag,
 };
 use super::super::planner::ZipEntryPlan;
 use super::super::retry::RetryCoordinator;
@@ -53,9 +53,17 @@ use super::scheduler::TransferScheduler;
 #[allow(dead_code)] // used only by the dev library's transfer benchmark
 pub(crate) mod bench;
 
+/// Marker-free ZIP entries at or above this size are uploaded with deterministic parallel
+/// 8 MiB multipart uploads so large binaries saturate the Lambda network interface instead
+/// of serializing on a single HTTP connection.
+const MULTIPART_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+const MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
+const MULTIPART_PART_CONCURRENCY: usize = 8;
+const MULTIPART_CONTENT_MD5_METADATA_KEY: &str = "shin-content-md5";
+
 pub(super) enum UploadPayload {
-    /// A fully materialized body. Produced by the comparison pass when a small entry was
-    /// spooled, and by tests.
+    /// A fully materialized body. Produced by the synchronous small-entry fast path, by
+    /// the comparison pass when a small entry was spooled, and by tests.
     Bytes {
         bytes: Bytes,
         body_state: Arc<UploadBodyState>,
@@ -95,11 +103,18 @@ impl UploadPayload {
         stats: &Arc<DeploymentStats>,
         detailed_failure_diagnostics: bool,
     ) -> Self {
+        let body_state = Arc::new(UploadBodyState::new(detailed_failure_diagnostics));
+        // Pre-populate the authenticated catalog MD5 so streaming uploads can send
+        // upfront `Content-MD5` and reconcile early conditional conflicts (412) even
+        // if S3 rejects on headers before the stream completes.
+        if let Some(integrity) = &plan.trusted_integrity {
+            body_state.record_etag_md5(integrity.md5.clone());
+        }
         Self::ZipEntry {
             store,
             plan: std::sync::Arc::new(plan),
             content_length,
-            body_state: Arc::new(UploadBodyState::new(detailed_failure_diagnostics)),
+            body_state,
             body_attempts: Arc::new(AtomicUsize::new(0)),
             marker_replacements: None,
             deployment_stats: Some(Arc::clone(stats)),
@@ -129,6 +144,17 @@ impl UploadPayload {
         match self {
             UploadPayload::Bytes { bytes, .. } => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             UploadPayload::ZipEntry { content_length, .. } => *content_length,
+        }
+    }
+
+    fn marker_free_crc32(&self) -> Option<u32> {
+        match self {
+            Self::ZipEntry {
+                plan,
+                marker_replacements: None,
+                ..
+            } => Some(plan.crc32),
+            _ => None,
         }
     }
 
@@ -204,13 +230,14 @@ pub(in crate::s3) async fn upload_zip_entries(
     let transfer_result = async {
         for (archive_index, plans) in zip_plans {
             let source = archives[archive_index].source.clone();
+            let preloaded_tail = archives[archive_index].tail.as_ref();
             archive_diagnostics_sources.push((archive_index, source.clone()));
             let Some(source_index) = plans.first().map(|plan| plan.source_index) else {
                 continue;
             };
             debug_assert!(plans.iter().all(|plan| plan.source_index == source_index));
             let has_source_markers = !request.source_markers[source_index].is_empty();
-            let plans = plans
+            let mut plans = plans
                 .into_iter()
                 .filter(|plan| {
                     !catalog_skips_zip_entry(
@@ -228,7 +255,7 @@ pub(in crate::s3) async fn upload_zip_entries(
                 compile_marker_replacements(&request.source_markers[source_index])?;
             let source_window_bytes =
                 source_window_bytes_for_archive(&request.runtime, source.len(), plans.len());
-            let store = SourceBlockStore::new(
+            let store = SourceBlockStore::new_with_tail(
                 source.clone(),
                 &plans,
                 SourceBlockOptions {
@@ -238,8 +265,25 @@ pub(in crate::s3) async fn upload_zip_entries(
                     window_bytes: source_window_bytes,
                 },
                 Arc::clone(&source_budget),
+                preloaded_tail,
             )?;
             block_stores.push(Arc::clone(&store));
+            // Start prefetching source blocks immediately before spawning any workers so
+            // S3 GETs are already in flight on the first poll.
+            store.start_scheduler();
+
+            // Longest-Processing-Time-First (LPT) scheduling: when the entire archive fits
+            // inside the resident source window, dispatch largest objects first so a big
+            // asset never lands as a tail straggler after all small files finish.
+            if source.len() <= source_window_bytes as u64 {
+                plans.sort_by(|left, right| {
+                    right
+                        .size
+                        .cmp(&left.size)
+                        .then_with(|| left.source_offset.cmp(&right.source_offset))
+                });
+            }
+
             tracing::info!(
                 archive_index,
                 source_zip_bytes = source.len(),
@@ -251,7 +295,6 @@ pub(in crate::s3) async fn upload_zip_entries(
                 max_parallel_transfers = request.runtime.max_parallel_transfers,
                 "planned source block schedule"
             );
-            let mut scheduler_started = false;
             for plan in plans {
                 let task_store = Arc::clone(&store);
                 let state = state.clone();
@@ -265,22 +308,39 @@ pub(in crate::s3) async fn upload_zip_entries(
 
                 scheduler
                     .spawn(async move {
-                        // transferTaskTotal / transferPrepare / transferPutWait:
-                        // the task body encloses the comparison pass and the
-                        // destination PUT, so the two sub-spans are disjoint and
-                        // their sum is at most the task total at microsecond
-                        // resolution for a task that runs to completion; a task
-                        // aborted at the work deadline records `transferPrepare`
-                        // but never the spans it did not finish. The prepare
-                        // span is recorded on every exit from
-                        // `prepare_zip_entry_upload` — including the skip and
-                        // error paths, which did the same comparison work. These
-                        // accumulate per task and are summed across concurrently
-                        // running tasks; see the `PhaseMillis` definition site
-                        // in `diagnostics.rs` for why they are not a wall-clock
-                        // partition of `transfer`.
                         let task_started = std::time::Instant::now();
                         let outcome = async {
+                            // Large marker-free entries use deterministic parallel multipart
+                            // upload to saturate the NIC across multiple S3 connections.
+                            if marker_replacements.is_none()
+                                && plan.size >= MULTIPART_THRESHOLD_BYTES
+                            {
+                                let put_started = std::time::Instant::now();
+                                let precondition =
+                                    destination_write_precondition(destination_object.as_ref());
+                                let result = upload_large_entry_multipart(
+                                    PutContext {
+                                        destination_s3: &state.destination_s3,
+                                        destination_bucket: &destination_bucket,
+                                        retry: &put_retry,
+                                        retry_coordinator: &put_retry_coordinator,
+                                        diagnostics: &put_diagnostics,
+                                        stats: &stats,
+                                        work_deadline: deadlines.work(),
+                                    },
+                                    &stats,
+                                    &task_store,
+                                    &plan,
+                                    destination_object.as_ref(),
+                                    precondition,
+                                )
+                                .await;
+                                stats.add_transfer_put_wait_micros(crate::util::duration_micros(
+                                    put_started.elapsed(),
+                                ));
+                                return result;
+                            }
+
                             let prepare_started = std::time::Instant::now();
                             let prepared = prepare_zip_entry_upload(
                                 &task_store,
@@ -328,10 +388,6 @@ pub(in crate::s3) async fn upload_zip_entries(
                         outcome
                     })
                     .await?;
-                if !scheduler_started {
-                    store.start_scheduler();
-                    scheduler_started = true;
-                }
             }
         }
 
@@ -355,6 +411,270 @@ pub(in crate::s3) async fn upload_zip_entries(
             Err(error).context(format!("source task cleanup also failed: {drain_error}"))
         }
     }
+}
+
+/// Deterministic parallel 8 MiB multipart upload for large marker-free ZIP entries
+/// (`>= 32 MiB`).
+///
+/// For cataloged archives where the destination already has a same-sized multipart object,
+/// performs one `HeadObject` probe on `x-amz-meta-shin-content-md5` to skip unchanged
+/// large binaries without reading or transferring a single byte.
+async fn upload_large_entry_multipart(
+    context: PutContext<'_>,
+    stats: &Arc<DeploymentStats>,
+    store: &Arc<SourceBlockStore>,
+    plan: &ZipEntryPlan,
+    destination_object: Option<&DestinationObject>,
+    precondition: Option<DestinationWritePrecondition>,
+) -> Result<()> {
+    // Skip-unchanged probe for previously multipart-uploaded large objects.
+    if let (Some(integrity), Some(dest)) = (&plan.trusted_integrity, destination_object)
+        && dest.size == Some(plan.size)
+        && dest.etag.as_deref().is_some_and(|etag| etag.contains('-'))
+        && let Ok(head) = context
+            .destination_s3
+            .head_object(context.destination_bucket, &plan.destination_key, true)
+            .await
+        && head.content_length == Some(plan.size)
+        && head
+            .metadata
+            .get(MULTIPART_CONTENT_MD5_METADATA_KEY)
+            .is_some_and(|md5| md5 == &integrity.md5)
+    {
+        // Release the entry's planned block claims since we skipped reading it.
+        let _claim = store.claim_zip_entry_attempt(plan);
+        context.stats.add_catalog_skip();
+        context.stats.add_skipped_object();
+        return Ok(());
+    }
+
+    let metadata_storage = plan
+        .trusted_integrity
+        .as_ref()
+        .map(|integrity| (MULTIPART_CONTENT_MD5_METADATA_KEY, integrity.md5.as_str()));
+    let metadata_slice: &[(&str, &str)] = match &metadata_storage {
+        Some(pair) => std::slice::from_ref(pair),
+        None => &[],
+    };
+
+    let upload_id = context
+        .destination_s3
+        .create_multipart_upload(
+            context.destination_bucket,
+            &plan.destination_key,
+            resolved_content_type(&plan.destination_key),
+            metadata_slice,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "failed to create multipart upload for {}",
+                sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES)
+            )
+        })?;
+
+    let result = drive_multipart_parts_and_complete(
+        &context,
+        stats,
+        store,
+        plan,
+        &upload_id,
+        precondition.as_ref(),
+    )
+    .await;
+
+    if result.is_err() {
+        let _ = context
+            .destination_s3
+            .abort_multipart_upload(
+                context.destination_bucket,
+                &plan.destination_key,
+                &upload_id,
+            )
+            .await;
+    }
+    result
+}
+
+async fn drive_multipart_parts_and_complete(
+    context: &PutContext<'_>,
+    stats: &Arc<DeploymentStats>,
+    store: &Arc<SourceBlockStore>,
+    plan: &ZipEntryPlan,
+    upload_id: &str,
+    precondition: Option<&DestinationWritePrecondition>,
+) -> Result<()> {
+    let mut reader = zip_entry_reader(
+        Arc::clone(store),
+        plan.clone(),
+        Some(TransferFetchStats {
+            stats: Arc::clone(stats),
+            phase: SourceFetchPhase::Put,
+        }),
+    )?;
+
+    let mut full_crc32 = Crc32Hasher::new();
+    let mut full_md5 = Md5::new();
+    let mut total_bytes = 0_u64;
+    let mut part_number = 0_u32;
+    let mut part_raw_md5s: Vec<(u32, [u8; 16])> = Vec::new();
+    let mut completed_parts: Vec<(u32, String)> = Vec::new();
+    let mut in_flight = FuturesUnordered::new();
+
+    loop {
+        let mut part_buf = Vec::with_capacity(MULTIPART_PART_BYTES);
+        while part_buf.len() < MULTIPART_PART_BYTES {
+            let mut chunk = [0_u8; ZIP_ENTRY_READ_CHUNK_BYTES];
+            let max_read = (MULTIPART_PART_BYTES - part_buf.len()).min(chunk.len());
+            let read = reader.read(&mut chunk[..max_read]).await?;
+            if read == 0 {
+                break;
+            }
+            let slice = &chunk[..read];
+            total_bytes = total_bytes.saturating_add(read as u64);
+            validate_zip_entry_size_not_exceeded(plan, total_bytes)?;
+            full_crc32.update(slice);
+            full_md5.update(slice);
+            part_buf.extend_from_slice(slice);
+        }
+
+        if part_buf.is_empty() {
+            break;
+        }
+
+        part_number = part_number.saturating_add(1);
+        let raw_md5: [u8; 16] = Md5::digest(&part_buf).into();
+        let part_md5_hex = lower_hex(&raw_md5);
+        let content_md5_b64 = md5_hex_to_base64(&part_md5_hex)
+            .ok_or_else(|| anyhow!("failed to encode part Content-MD5"))?;
+        part_raw_md5s.push((part_number, raw_md5));
+
+        let part_bytes = Bytes::from(part_buf);
+        let s3 = context.destination_s3.clone();
+        let bucket = context.destination_bucket.to_string();
+        let key = plan.destination_key.clone();
+        let uid = upload_id.to_string();
+        let retry = context.retry.clone();
+        let retry_coordinator = context.retry_coordinator;
+        let diagnostics = context.diagnostics;
+        let work_deadline = context.work_deadline;
+
+        in_flight.push(async move {
+            let max_attempts = retry.max_attempts.max(1);
+            for attempt in 1..=max_attempts {
+                if !retry_coordinator
+                    .wait_for_throttle_cooldown_before_deadline(diagnostics, work_deadline)
+                    .await
+                {
+                    return Err(anyhow!(
+                        "destination UploadPart throttle cooldown reached deployment work deadline"
+                    ));
+                }
+                diagnostics.wire_attempts.fetch_add(1, Ordering::Relaxed);
+                match s3
+                    .upload_part(
+                        &bucket,
+                        &key,
+                        &uid,
+                        part_number,
+                        &content_md5_b64,
+                        part_bytes.clone(),
+                    )
+                    .await
+                {
+                    Ok(etag) => {
+                        return Ok((part_number, etag));
+                    }
+                    Err(error) => {
+                        let code = write_error_code(&error);
+                        let throttled = code
+                            .as_deref()
+                            .is_some_and(crate::util::is_throttle_error_code);
+                        diagnostics.record_failure(&error, throttled);
+                        if is_retryable_write_error(&error) && attempt < max_attempts {
+                            if !wait_for_write_retry_before_deadline(
+                                retry_coordinator,
+                                diagnostics,
+                                &retry,
+                                attempt,
+                                throttled,
+                                work_deadline,
+                            )
+                            .await
+                            {
+                                return Err(error.into());
+                            }
+                            diagnostics.retry_attempts.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+            Err(anyhow!("UploadPart {part_number} exhausted retries"))
+        });
+
+        if in_flight.len() >= MULTIPART_PART_CONCURRENCY
+            && let Some(finished) = in_flight.next().await
+        {
+            completed_parts.push(finished?);
+        }
+    }
+
+    // Validate the complete entry's size, CRC32, and authenticated MD5 BEFORE completing
+    // the multipart upload so corrupted archives can never become visible in S3.
+    drop(reader);
+    validate_zip_entry_output(plan, total_bytes, full_crc32.finalize())?;
+    let actual_full_md5 = finalize_digest(full_md5);
+    plan.validate_trusted_md5(&actual_full_md5)?;
+
+    while let Some(finished) = in_flight.next().await {
+        completed_parts.push(finished?);
+    }
+
+    completed_parts.sort_by_key(|(num, _)| *num);
+    part_raw_md5s.sort_by_key(|(num, _)| *num);
+    let mut compound = Md5::new();
+    for (_, raw) in &part_raw_md5s {
+        compound.update(raw);
+    }
+    let expected_multipart_etag = format!("{}-{}", finalize_digest(compound), part_raw_md5s.len());
+
+    let (if_match, if_none_match) = match precondition {
+        Some(DestinationWritePrecondition::IfMatch(etag)) => (Some(etag.as_str()), None),
+        Some(DestinationWritePrecondition::IfNoneMatch) => (None, Some("*")),
+        None => (None, None),
+    };
+    let output = context
+        .destination_s3
+        .complete_multipart_upload(
+            context.destination_bucket,
+            &plan.destination_key,
+            upload_id,
+            &completed_parts,
+            if_match,
+            if_none_match,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "failed to complete multipart upload for {}",
+                sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES)
+            )
+        })?;
+
+    if let Some(actual_etag) = output.etag.as_deref().and_then(normalize_etag)
+        && actual_etag != expected_multipart_etag
+    {
+        return Err(anyhow!(
+            "destination CompleteMultipartUpload for {} returned ETag {} but uploaded parts have deterministic ETag {expected_multipart_etag}; destination objects must use SSE-S3",
+            sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES),
+            sanitize_diagnostic(&actual_etag, MAX_DIAGNOSTIC_VALUE_BYTES),
+        ));
+    }
+
+    context.stats.add_uploaded_object(total_bytes);
+    Ok(())
 }
 
 pub(super) fn catalog_skips_zip_entry(
@@ -387,6 +707,25 @@ pub(super) async fn prepare_zip_entry_upload(
 ) -> Result<Option<UploadPayload>> {
     if marker_replacements.is_none() && !should_compare_marker_free_entry(plan, destination_object)
     {
+        // Fast path for small marker-free entries (<= 256 KiB): decode synchronously from
+        // the resident source block without spawning a producer task, channel, or async
+        // decompression wrapper, release block claims immediately, and upload with an
+        // upfront `Content-MD5` header.
+        if plan.size <= SMALL_ENTRY_SYNC_DECODE_MAX_BYTES {
+            let fetch_stats = TransferFetchStats {
+                stats: Arc::clone(stats),
+                phase: SourceFetchPhase::Prepare,
+            };
+            let (bytes, etag_md5) =
+                decode_small_zip_entry_sync(store, plan, Some(&fetch_stats)).await?;
+            let payload = UploadPayload::from_spooled_bytes(
+                bytes,
+                stats.detailed_failure_diagnostics_enabled(),
+            );
+            payload.body_state().record_etag_md5(etag_md5);
+            return Ok(Some(payload));
+        }
+
         return Ok(Some(UploadPayload::from_zip_entry(
             store.clone(),
             plan.clone(),
@@ -396,12 +735,6 @@ pub(super) async fn prepare_zip_entry_upload(
         )));
     }
 
-    // Every entry admitted to the pre-upload comparison pass is counted exactly once
-    // as an MD5 hash attempt, whichever pass runs: marker planning, or the untrusted
-    // marker-free fallback. Trusted marker-free entries never reach this point (they
-    // are catalog-skipped or validated inline during upload), so the two counters
-    // here cover the comparison pass completely. The fallback is also reported
-    // separately as `catalog.fallbackHashAttempts`.
     if marker_replacements.is_none() && plan.trusted_integrity.is_none() {
         stats.add_catalog_fallback_hash_attempt();
     } else {
@@ -426,15 +759,10 @@ pub(super) async fn prepare_zip_entry_upload(
         return Ok(None);
     }
 
-    // The entry is now committed to uploading, so a marker entry that retained its
-    // replaced output during comparison counts as a spooled upload here — never in the
-    // comparison pass, which also runs for entries the ETag check above skips.
     if prepared.marker_spooled {
         stats.add_marker_spooled_upload();
     }
 
-    // A spooled payload no longer reads the archive, so the source blocks behind it must
-    // not be pinned for a replay that will never happen.
     if !prepared.spooled {
         store.retain_zip_entry_for_replay(plan);
     }
@@ -471,11 +799,6 @@ async fn prepare_zip_entry_for_comparison(
     spool_limit_bytes: u64,
 ) -> Result<PreparedUploadPayload> {
     if let Some(replacements) = marker_replacements {
-        // PutObject requires an exact length before its retryable body starts. This
-        // pass validates and counts. When the replaced output fits the spool budget it
-        // is retained and becomes the retryable body directly, so the upload reuses
-        // this single decode; only an output over the cap incurs the second streaming
-        // pass (`from_marker_zip_entry`).
         stats.add_marker_planning_pass();
         let (planned, spooled) = plan_marker_zip_entry_spooled(
             store.clone(),
@@ -490,8 +813,6 @@ async fn prepare_zip_entry_for_comparison(
         .await?;
         let etag = Some(planned.md5);
         validate_put_object_size(plan, planned.output_bytes)?;
-        // Counting the spooled upload is deferred to the caller: an entry whose ETag
-        // matches the destination is skipped without uploading, and must not count.
         let (payload, spooled, marker_spooled) = match spooled {
             Some(bytes) => (
                 UploadPayload::from_spooled_bytes(
@@ -521,8 +842,6 @@ async fn prepare_zip_entry_for_comparison(
             marker_spooled,
         })
     } else {
-        // The marker-free comparison pass spools decoded output within the budget; a
-        // spooled payload no longer reads the archive during upload.
         let hashed =
             hash_zip_entry_reader(store.clone(), plan.clone(), spool_limit_bytes, stats).await?;
         let spooled = hashed.spooled.is_some();
@@ -565,6 +884,14 @@ pub(super) async fn upload_payload(
     precondition: Option<DestinationWritePrecondition>,
 ) -> Result<()> {
     let mut last_error = None;
+    let content_type = resolved_content_type(destination_key);
+    let content_length = payload.content_length();
+    let content_md5 = payload.body_state().etag_md5().and_then(md5_hex_to_base64);
+    let content_crc32 = if content_md5.is_none() {
+        payload.marker_free_crc32().map(crc32_to_base64)
+    } else {
+        None
+    };
 
     let max_attempts = context.retry.max_attempts.max(1);
     for attempt in 1..=max_attempts {
@@ -580,12 +907,6 @@ pub(super) async fn upload_payload(
         }
         payload.reset_attempt_diagnostics();
         let body = payload_body(&payload);
-        let request = context
-            .destination_s3
-            .put_object()
-            .bucket(context.destination_bucket)
-            .key(destination_key);
-        let request = apply_put_precondition(request, precondition.as_ref());
         context
             .diagnostics
             .wire_attempts
@@ -595,23 +916,31 @@ pub(super) async fn upload_payload(
             .detailed_failure_diagnostics_enabled()
             .then(Instant::now);
 
-        let result = apply_put_content_type(request, destination_key)
-            .body(body)
-            .customize()
-            .config_override(
-                aws_sdk_s3::config::Builder::new()
-                    .retry_config(RetryConfig::disabled())
-                    // SSE-S3 destinations are proven by ETag, so the provider never asks the
-                    // SDK to compute an additional checksum it would not otherwise send.
-                    .request_checksum_calculation(RequestChecksumCalculation::WhenRequired),
-            )
-            .send()
+        let (if_match, if_none_match) = match precondition.as_ref() {
+            Some(DestinationWritePrecondition::IfMatch(etag)) => (Some(etag.as_str()), None),
+            Some(DestinationWritePrecondition::IfNoneMatch) => (None, Some("*")),
+            None => (None, None),
+        };
+        let result = context
+            .destination_s3
+            .put_object(PutObjectInput {
+                bucket: context.destination_bucket,
+                key: destination_key,
+                content_type,
+                content_length,
+                content_md5_base64: content_md5.as_deref(),
+                content_crc32_base64: content_crc32.as_deref(),
+                if_match,
+                if_none_match,
+                body,
+            })
             .await;
         let attempt_elapsed = attempt_started.map_or(Duration::ZERO, |started| started.elapsed());
 
         match result {
-            Ok(_) => {
-                context.stats.add_uploaded_object(payload.content_length());
+            Ok(output) => {
+                verify_put_etag(destination_key, &payload, &output)?;
+                context.stats.add_uploaded_object(content_length);
                 return Ok(());
             }
             Err(error) => {
@@ -628,10 +957,6 @@ pub(super) async fn upload_payload(
                 let conditional_conflict = is_conditional_write_conflict(&error);
                 if conditional_conflict {
                     context.stats.add_conditional_conflict();
-                    if reconcile_conditional_put(&context, destination_key, &payload).await {
-                        context.stats.add_uploaded_object(payload.content_length());
-                        return Ok(());
-                    }
                 }
                 if let Some(validation_error) = payload.body_state().validation_error() {
                     return Err(anyhow!(validation_error.to_string())).with_context(|| {
@@ -646,6 +971,17 @@ pub(super) async fn upload_payload(
                 } else {
                     is_retryable_write_error(&error)
                 };
+                let ambiguous_transport = matches!(
+                    error,
+                    crate::aws::AwsError::DispatchFailure { .. }
+                        | crate::aws::AwsError::TimeoutError(_)
+                );
+                if (conditional_conflict || (ambiguous_transport && attempt == max_attempts))
+                    && reconcile_conditional_put(&context, destination_key, &payload).await
+                {
+                    context.stats.add_uploaded_object(content_length);
+                    return Ok(());
+                }
                 if retryable && attempt < max_attempts {
                     if !wait_for_write_retry_before_deadline(
                         context.retry_coordinator,
@@ -701,20 +1037,36 @@ pub(super) async fn upload_payload(
     }))
 }
 
-fn apply_put_precondition(
-    request: aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder,
-    precondition: Option<&DestinationWritePrecondition>,
-) -> aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder {
-    match precondition {
-        Some(DestinationWritePrecondition::IfMatch(etag)) => request.if_match(etag.as_str()),
-        Some(DestinationWritePrecondition::IfNoneMatch) => request.if_none_match("*"),
-        None => request,
+fn verify_put_etag(
+    destination_key: &str,
+    payload: &UploadPayload,
+    output: &PutObjectOutput,
+) -> Result<()> {
+    let (Some(expected), Some(actual)) = (
+        payload.body_state().etag_md5(),
+        output.etag.as_deref().and_then(normalize_etag),
+    ) else {
+        return Ok(());
+    };
+    if actual == expected {
+        return Ok(());
     }
+    let encryption = output
+        .server_side_encryption
+        .as_deref()
+        .unwrap_or("not reported");
+    Err(anyhow!(
+        "destination PutObject for {} returned ETag {} but the uploaded bytes have MD5 {expected}; \
+         destination objects must use SSE-S3 (server-side encryption: {})",
+        sanitize_diagnostic(destination_key, MAX_DIAGNOSTIC_VALUE_BYTES),
+        sanitize_diagnostic(&actual, MAX_DIAGNOSTIC_VALUE_BYTES),
+        sanitize_diagnostic(encryption, MAX_DIAGNOSTIC_VALUE_BYTES),
+    ))
 }
 
-pub(super) fn payload_body(payload: &UploadPayload) -> ByteStream {
+pub(super) fn payload_body(payload: &UploadPayload) -> HttpBody {
     match payload {
-        UploadPayload::Bytes { bytes, .. } => ByteStream::from(bytes.clone()),
+        UploadPayload::Bytes { bytes, .. } => HttpBody::from_bytes(bytes.clone()),
         UploadPayload::ZipEntry {
             store,
             plan,
@@ -762,15 +1114,9 @@ async fn reconcile_conditional_put(
     let Some(expected_identity) = payload.body_state().etag_md5() else {
         return false;
     };
-    // The PUT loop owns the retry budget, so reconciliation is one wire attempt.
     let head = match context
         .destination_s3
-        .head_object()
-        .bucket(context.destination_bucket)
-        .key(destination_key)
-        .customize()
-        .config_override(aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()))
-        .send()
+        .head_object(context.destination_bucket, destination_key, false)
         .await
     {
         Ok(head) => head,
@@ -785,12 +1131,9 @@ async fn reconcile_conditional_put(
         }
     };
 
-    let size_matches = head
-        .content_length()
-        .and_then(|size| u64::try_from(size).ok())
-        == Some(payload.content_length());
+    let size_matches = head.content_length == Some(payload.content_length());
     let content_identity_matches =
-        head.e_tag().map(|etag| etag.trim_matches('"')) == Some(expected_identity);
+        head.etag.as_deref().and_then(normalize_etag).as_deref() == Some(expected_identity);
     if !size_matches || !content_identity_matches {
         return false;
     }
@@ -824,8 +1167,6 @@ async fn hash_zip_entry_reader(
     spool_limit_bytes: u64,
     stats: &Arc<DeploymentStats>,
 ) -> Result<HashedZipEntry> {
-    // The comparison pass is a prepare-phase read, so its source fetch waits
-    // land in `transferPrepareSourceWait`.
     let reader = zip_entry_reader(
         store,
         plan.clone(),
@@ -843,8 +1184,6 @@ async fn hash_zip_entry_reader(
 
 struct HashedZipEntry {
     etag: String,
-    /// Decoded output, retained only when the entry fit the spool limit. Reusing it turns
-    /// the comparison pass and the upload into one decode instead of two.
     spooled: Option<Bytes>,
 }
 
@@ -857,9 +1196,6 @@ pub(super) async fn digest_async_reader(
     let mut crc32 = Crc32Hasher::new();
     let mut bytes = 0_u64;
     let mut buffer = vec![0; ZIP_ENTRY_READ_CHUNK_BYTES];
-    // The declared size is authoritative here: `validate_zip_entry_output` rejects any
-    // entry whose decoded length disagrees with it, so a hostile archive cannot use a
-    // small declared size to spool a large body.
     let mut spool = (plan.size <= spool_limit_bytes)
         .then(|| Vec::with_capacity(usize::try_from(plan.size).unwrap_or(0)));
 

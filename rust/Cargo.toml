@@ -77,67 +77,62 @@ async-compression = { version = "0.4", default-features = false, features = [
   "tokio",
   "deflate",
 ] }
-# Keep the Astral fork: releases after upstream async_zip 0.0.19 carry the ZIP64 and
-# hostile-metadata validation used at this trust boundary. Review both projects before
-# each incompatible upgrade; 0.0.21 adds strict short-read and truncation handling.
-async_zip = { package = "astral_async_zip", version = "0.0.21", features = [
-  "tokio",
-  "deflate",
-] }
-aws-config = { version = "1", default-features = false, features = [
-  "behavior-version-latest",
-  "default-https-client",
-  "rt-tokio",
+aws-lc-rs = { version = "1", default-features = false, features = [
+  "aws-lc-sys",
 ] }
 aws_lambda_events = { version = "1", default-features = false, features = [
   "cloudformation",
 ] }
-aws-sdk-cloudfront = { version = "1", default-features = false, features = [
-  "behavior-version-latest",
-  "default-https-client",
-  "rt-tokio",
-] }
-aws-sdk-s3 = { version = "1", default-features = false, features = [
-  "behavior-version-latest",
-  "default-https-client",
-  "http-1x",
-  "rt-tokio",
-  "sigv4a",
-] }
+base64 = "0.22"
 bytes = "1"
 crc32fast = "1"
 fastrand = "2"
+flate2 = { version = "1", default-features = false, features = [
+  "rust_backend",
+] }
 futures-util = "0.3"
 globset = "0.4"
+http = "1"
 http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = [
+  "aws-lc-rs",
+  "http1",
+  "tls12",
+  "webpki-roots",
+] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 lambda_runtime = "1"
 md-5 = "0.11"
 mime_guess = "2"
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+quick-xml = "0.41"
+rustls = { version = "0.23", default-features = false, features = [
+  "aws_lc_rs",
+  "std",
+  "tls12",
+] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
+serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = [
   "io-util",
   "macros",
+  "net",
+  "rt",
   "rt-multi-thread",
   "sync",
   "time",
 ] }
+tower-service = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
 urlencoding = "2"
+webpki-roots = "1"
 
 [dev-dependencies]
 allocation-counter = "0.8.1"
-aws-smithy-http-client = { version = "1", features = ["test-util"] }
-# Test-only: decodes the Info-ZIP / Python ZIP64 fixtures in
-# `src/s3/archive/tests.rs`. Held at 0.22 to match what `aws_lambda_events`,
-# `hyper-util`, and the AWS SDK already resolve -- moving to 0.23 gains nothing
-# here and puts a second `base64` major in the graph.
-base64 = "0.22"
 criterion = "0.8"
-http = "1"
 proptest = "1.11.0"
 tokio = { version = "1", features = ["test-util"] }
 # Avoid `deflate`: it selects zlib-rs and changes the provider decoder in tests.
@@ -158,9 +153,8 @@ zip = { version = "9", default-features = false, features = [
 # - `strip = "symbols"`: detailed failure diagnostics run the provider Lambda with
 #   `RUST_BACKTRACE=1`, and a stripped symbol table reduces those opt-in backtraces to bare
 #   addresses on a runtime nobody can attach a debugger to. `strip = "debuginfo"` keeps the
-#   names and gives up ~4 MiB against `"symbols"` (x86_64 host build: 30.4 MB unset,
-#   20.9 MB debuginfo, 16.9 MB symbols).
+#   names and gives up ~4 MiB against `"symbols"`.
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "debuginfo"

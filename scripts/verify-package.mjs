@@ -43,6 +43,7 @@ const expectedLibraryFiles = [
   "package/lib/stable-json.js",
   "package/lib/validation.js",
   "package/lib/wire-schema-identity.js",
+  "package/lib/zip-writer.js",
 ].sort();
 const requiredFiles = [
   ...expectedLibraryFiles,
@@ -473,24 +474,66 @@ function verifyStagedProviderArchive(consumerDir, assemblyDir, arch) {
   );
 }
 
+function readZipEntryFromArchive(zipPath, targetName) {
+  const bytes = readFileSync(zipPath);
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, bytes.length - 65557);
+  for (let offset = bytes.length - 22; offset >= minOffset; offset--) {
+    if (bytes.readUInt32LE(offset) === 0x06054b50) {
+      eocdOffset = offset;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    return undefined;
+  }
+  const cdCount = bytes.readUInt16LE(eocdOffset + 10);
+  let cursor = bytes.readUInt32LE(eocdOffset + 16);
+  for (let index = 0; index < cdCount; index++) {
+    if (bytes.readUInt32LE(cursor) !== 0x02014b50) {
+      return undefined;
+    }
+    const method = bytes.readUInt16LE(cursor + 10);
+    const compressedSize = bytes.readUInt32LE(cursor + 20);
+    const nameLen = bytes.readUInt16LE(cursor + 28);
+    const extraLen = bytes.readUInt16LE(cursor + 30);
+    const commentLen = bytes.readUInt16LE(cursor + 32);
+    const localHeaderOffset = bytes.readUInt32LE(cursor + 42);
+    const name = bytes.subarray(cursor + 46, cursor + 46 + nameLen).toString("utf8");
+    cursor += 46 + nameLen + extraLen + commentLen;
+    if (name !== targetName) {
+      continue;
+    }
+    const localNameLen = bytes.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = bytes.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const raw = bytes.subarray(dataStart, dataStart + compressedSize);
+    return method === 0 ? Buffer.from(raw) : inflateRawSync(raw);
+  }
+  return undefined;
+}
+
 function verifyCatalogedConsumerAsset(assemblyDir) {
   const manifest = JSON.parse(readFileSync(join(assemblyDir, "ConsumerStack.assets.json"), "utf8"));
   const catalogAssets = Object.values(manifest.files ?? {}).filter((asset) => {
     const stagedPath = asset.source?.path;
     return (
-      asset.source?.packaging === "zip" &&
+      asset.source?.packaging === "file" &&
       typeof stagedPath === "string" &&
-      existsSync(join(assemblyDir, stagedPath, ".shin", "catalog.v1.json"))
+      stagedPath.endsWith(".zip") &&
+      existsSync(join(assemblyDir, stagedPath)) &&
+      readZipEntryFromArchive(join(assemblyDir, stagedPath), ".shin/catalog.v1.json") !== undefined
     );
   });
   assert(
     catalogAssets.length === 1,
-    `Expected one cataloged ZIP_DIRECTORY asset, found ${catalogAssets.length}.`,
+    `Expected one cataloged ZIP file asset, found ${catalogAssets.length}.`,
   );
   const catalogAsset = catalogAssets[0];
-  const stagedDirectory = join(assemblyDir, catalogAsset.source.path);
-  assert(statSync(stagedDirectory).isDirectory(), "Cataloged asset was not staged as a directory.");
-  const catalogBytes = readFileSync(join(stagedDirectory, ".shin", "catalog.v1.json"));
+  const stagedArchive = join(assemblyDir, catalogAsset.source.path);
+  assert(statSync(stagedArchive).isFile(), "Cataloged asset was not staged as a ZIP file.");
+  const catalogBytes = readZipEntryFromArchive(stagedArchive, ".shin/catalog.v1.json");
+  assert(catalogBytes, "Cataloged archive did not contain .shin/catalog.v1.json.");
   const catalog = JSON.parse(catalogBytes.toString("utf8"));
   assert(catalog.version === 1, "Cataloged asset did not contain the authenticated v1 schema.");
   assert(

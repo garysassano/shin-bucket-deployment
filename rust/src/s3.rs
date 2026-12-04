@@ -16,7 +16,7 @@ pub mod bench_internals;
 mod content_type;
 mod destination;
 mod planner;
-mod retry;
+pub(crate) mod retry;
 mod transfer;
 
 pub(crate) use destination::{
@@ -40,7 +40,7 @@ pub(crate) const S3_OBJECT_KEY_MAX_BYTES: usize = 1024;
 pub(crate) const S3_SINGLE_COPY_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 pub(crate) const S3_SINGLE_PUT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 const ADAPTIVE_CACHE_BASE_OVERHEAD: u64 = 64 * 1024 * 1024;
-const ADAPTIVE_CACHE_WORKER_OVERHEAD: u64 = 12 * 1024 * 1024;
+const ADAPTIVE_CACHE_WORKER_OVERHEAD: u64 = 3 * 1024 * 1024;
 const ADAPTIVE_CACHE_FILE_OVERHEAD: u64 = 2 * 1024;
 const ADAPTIVE_CACHE_LARGE_THRESHOLD: u64 = 512 * 1024 * 1024;
 const ADAPTIVE_CACHE_LARGE_RSS_SLACK: u64 = 384 * 1024 * 1024;
@@ -158,16 +158,38 @@ pub(crate) async fn deploy(
     )?;
 
     let filters = compile_filters(&request.exclude, &request.include)?;
-    let (archives, deployment_manifest) = timeout_at(
-        deadlines.work(),
-        planner::plan_deployment(state, request, &filters, &stats, Arc::clone(&source_budget)),
-    )
+    // Overlap source planning with the first destination ListObjectsV2 page AND (when
+    // stale/previous cleanup is enabled) the destination bucket's ownership-tag read so
+    // their network RTTs hide behind planning instead of running sequentially.
+    let list_prefix = crate::namespace::namespace_list_prefix(&request.dest_bucket_prefix);
+    let needs_owner_tags =
+        request.delete_stale_objects_on_deployment || previous_cleanup_prefix.is_some();
+    let (plan_result, first_page_result, owner_tags_result) = timeout_at(deadlines.work(), async {
+        let plan_fut =
+            planner::plan_deployment(state, request, &filters, &stats, Arc::clone(&source_budget));
+        let list_fut = destination::fetch_first_destination_page(
+            state,
+            &request.dest_bucket_name,
+            list_prefix.as_deref(),
+        );
+        let tags_fut = async {
+            if needs_owner_tags {
+                Some(
+                    crate::namespace::read_bucket_owner_tags(state, &request.dest_bucket_name)
+                        .await,
+                )
+            } else {
+                None
+            }
+        };
+        tokio::join!(plan_fut, list_fut, tags_fut)
+    })
     .await
-    .context("S3 deployment planning exceeded the deployment work deadline")??;
-    // planValidation (phase-level half): the deployment preflight over the
-    // whole manifest. The per-archive halves (directory validation and
-    // catalog-to-ZIP validation) are charged in `s3/planner.rs`; see the
-    // accounting rules at the `PhaseMillis` definition site in `diagnostics.rs`.
+    .context("S3 deployment planning exceeded the deployment work deadline")?;
+
+    // Preserve exact error precedence: planning and preflight validation errors always
+    // surface before any destination listing or bucket-tag error.
+    let (archives, deployment_manifest) = plan_result?;
     let started_validation = std::time::Instant::now();
     planner::validate_deployment_preflight(request, &deployment_manifest)?;
     stats.add_plan_validation_micros(crate::util::duration_micros(started_validation.elapsed()));
@@ -181,9 +203,10 @@ pub(crate) async fn deploy(
     stats.add_plan_millis(crate::util::duration_ms(started.elapsed()));
 
     let started = std::time::Instant::now();
+    let first_page = first_page_result?;
     let destination_plan = timeout_at(
         deadlines.work(),
-        destination::plan_destination(
+        destination::plan_destination_with_first_page(
             state,
             request,
             overlapping_previous_cleanup.map(OverlappingPreviousCleanup::prefix),
@@ -191,6 +214,7 @@ pub(crate) async fn deploy(
             &filters,
             &deployment_manifest,
             &stats,
+            first_page,
         ),
     )
     .await
@@ -240,6 +264,7 @@ pub(crate) async fn deploy(
                 filters: &filters,
                 manifest: &deployment_manifest,
                 destination_plan: &destination_plan,
+                preloaded_owner_tags: owner_tags_result,
                 stats: &stats,
                 work_deadline: deadlines.work(),
             },
@@ -256,10 +281,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use aws_smithy_http_client::test_util::StaticReplayClient;
     use serde_json::json;
     use tokio::time::Instant as TokioInstant;
 
+    use crate::aws::StaticReplayClient;
     use crate::deadline::InvocationDeadlines;
     use crate::diagnostics::DeploymentStats;
     use crate::request::{RawDeploymentRequest, parse_request_with_memory};
@@ -273,7 +298,7 @@ mod tests {
 
         assert_eq!(
             adaptive_source_window_bytes(SOURCE_BUDGET_MIB, 84 * MIB as u64, 128, 32, 8 * MIB, 8,),
-            64 * MIB,
+            84 * MIB,
         );
     }
 

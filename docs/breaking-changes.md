@@ -4,6 +4,28 @@ This file holds authored release notes for `ShinBucketDeployment` changes that b
 
 ## Unreleased
 
+### Provider signs its own S3 and CloudFront requests
+
+The provider no longer uses the AWS SDK for Rust. It signs S3 and CloudFront requests with SigV4 and sends them over `hyper` and `rustls`, and the prebuilt archives are compiled for the CPU baselines of Lambda's hosts: Neoverse-N1 for arm64 and x86-64-v2 for x86_64. The compressed arm64 archive shrinks from 5.0 MiB to 2.8 MiB, and the x86_64 archive from 6.1 MiB to 3.1 MiB. Provider archive bytes change, so stack-shared handlers and custom resources advance through the existing ownership-safe replacement path, while deployment-scoped handlers update code in place. The custom-resource wire contract is unchanged.
+
+Cataloged sources are now written by a single-pass ZIP writer, so their asset hashes change once and CDK uploads each source archive again. Destination objects whose content is unchanged are still skipped.
+
+### Large files upload in parts
+
+Files of 32 MiB or more, in sources without deploy-time values, now upload as S3 multipart uploads of 8 MiB parts, up to 8 parts at a time. A failed upload is aborted, so the generated destination policy now grants `s3:AbortMultipartUpload` on the destination keys. These objects get a multipart `ETag` (`<md5-of-part-md5s>-<part count>`) instead of the file's MD5. They also carry `x-amz-meta-shin-content-md5` user metadata, which later deployments of cataloged sources compare to skip unchanged files.
+
+Affected: every deployment's role policy gains `s3:AbortMultipartUpload`. Only destinations with files of 32 MiB or more see the multipart `ETag` and the extra metadata; tools that compare an object's `ETag` with its file's MD5 no longer match for those objects.
+
+### Keys with XML-incompatible control characters can be deleted
+
+`DeleteObjects` cannot carry keys that contain characters XML 1.0 forbids, such as U+0001. The provider now deletes such keys one at a time with `DeleteObject`, so stale-object, previous-namespace and on-delete cleanup no longer fails on them. Other keys are still deleted in batches, now spread across 16 concurrent requests.
+
+### Uploads fail when S3 reports an `ETag` that is not the uploaded MD5
+
+After each successful `PutObject`, the provider now compares the response `ETag` with the MD5 of the bytes it sent and fails the deployment when they differ. Under the supported SSE-S3 destination encryption they always match, so a mismatch means the stored bytes differ from what was sent, or the bucket applied another encryption mode. The error names the encryption S3 reported.
+
+Affected: only destinations whose default encryption was changed outside the construct to SSE-KMS or DSSE-KMS, which synthesis already rejects. Those deployments previously succeeded while re-uploading every object on every run, because no skip decision could ever match; they now fail on the first upload. Restore SSE-S3 on the bucket.
+
 ### Deploy-time values are encoded per marker and require `aws-cdk-lib` 2.276.0
 
 `aws-cdk-lib` 2.276.0 ([aws/aws-cdk#39542](https://github.com/aws/aws-cdk/pull/39542)) changed what `Source.data`, `Source.jsonData` and `Source.yamlData` bind. Values now arrive unquoted, with a per-marker `markerEncodings` map, and `jsonData` escapes by default. Shin's previous provider rejected that shape, and its JSON escaping assumed the old pre-quoted values, so the peer dependency is now `aws-cdk-lib` `^2.276.0`. That release writes cloud-assembly schema 55, so apps also need AWS CDK CLI 2.1148.0 or later.
