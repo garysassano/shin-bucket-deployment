@@ -888,7 +888,7 @@ impl DeploymentStats {
     }
 
     pub(crate) fn release_source_global_bytes(&self, bytes: u64) {
-        let previous = match self.source_global_resident_bytes.fetch_update(
+        let previous = match self.source_global_resident_bytes.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |resident| Some(resident.saturating_sub(bytes)),
