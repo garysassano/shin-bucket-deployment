@@ -241,7 +241,7 @@ jobs:
         uses: jdx/mise-action@v4
         with:
           cache: true
-          install_args: actionlint ripgrep taplo github:github/gh-actions-lock
+          install_args: github:kjanat/actionlint ripgrep taplo github:github/gh-actions-lock
 
       - name: Lint GitHub Actions workflows
         run: actionlint

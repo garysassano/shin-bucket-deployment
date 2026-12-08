@@ -4,7 +4,8 @@
 # package.json's packageManager pin used by CI.
 # See the supply chain section of SECURITY.md.
 [tools]
-actionlint = "1.7.12"
+# Maintained fork: rhysd/actionlint stalled at 1.7.12, without parallel steps.
+"github:kjanat/actionlint" = "1.17.1"
 "github:github/gh-actions-lock" = { version = "0.5.1", bin = "gh-actions-lock" }
 node = "24"
 pnpm = "12.6.0"
