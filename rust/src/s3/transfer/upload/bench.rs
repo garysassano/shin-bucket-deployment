@@ -52,6 +52,7 @@ pub struct TransferBench {
     replacements: Option<Arc<MarkerReplacements>>,
     destination: Option<DestinationObject>,
     operation: TransferOperation,
+    enforce_content_md5: bool,
 }
 
 impl TransferBench {
@@ -101,7 +102,15 @@ impl TransferBench {
             replacements: compile_marker_replacements(&markers)?,
             destination,
             operation,
+            enforce_content_md5: false,
         })
+    }
+
+    /// Makes the sink reject a body that differs from its `Content-MD5`, as S3 does.
+    /// It hashes the whole body, so timing runs leave it off.
+    pub fn enforcing_content_md5(mut self) -> Self {
+        self.enforce_content_md5 = true;
+        self
     }
 
     /// `expected_output` enables exact-body fixture checks, outside timing runs.
@@ -163,6 +172,8 @@ impl TransferBench {
         let body_started = std::time::Instant::now();
         let result = async {
             let mut body = payload_body(&payload);
+            let content_md5 = payload.body_state().etag_md5().map(ToOwned::to_owned);
+            let mut received_md5 = self.enforce_content_md5.then(Md5::new);
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|error| anyhow!("{error}"))?;
                 let Ok(chunk) = frame.into_data() else {
@@ -175,6 +186,9 @@ impl TransferBench {
                         "fixture upload body differs from expected bytes"
                     );
                 }
+                if let Some(md5) = received_md5.as_mut() {
+                    md5.update(&chunk);
+                }
                 outcome.emitted_bytes += chunk.len() as u64;
                 std::hint::black_box(chunk);
             }
@@ -186,6 +200,12 @@ impl TransferBench {
                 payload.body_state().validation_error().is_none(),
                 "fixture body failed validation"
             );
+            if let (Some(received), Some(content_md5)) = (received_md5, content_md5) {
+                anyhow::ensure!(
+                    finalize_digest(received) == content_md5,
+                    "fixture body differs from its Content-MD5"
+                );
+            }
             Ok(())
         }
         .await;

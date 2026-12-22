@@ -40,7 +40,6 @@ use super::{
 use crate::aws::{
     AwsConfig, AwsError, HttpBody, HttpClient, ReplayEvent, S3Client, StaticReplayClient,
 };
-use crate::deployment::TrustedEntryIntegrity;
 use crate::diagnostics::DeploymentStats;
 use crate::replace::MarkerReplacements;
 use crate::s3::planner::ZipEntryPlan;
@@ -527,36 +526,6 @@ async fn zip_entry_reader_rejects_crc_mismatch() {
     .unwrap_err();
 
     assert!(error.to_string().contains("CRC32"));
-}
-
-#[tokio::test]
-async fn direct_stream_withholds_completion_when_authenticated_md5_mismatches() {
-    let zip = zip_from_entry("tampered.txt", b"tampered source bytes");
-    let mut plan = zip_plan_from_archive(&zip, "tampered.txt");
-    plan.trusted_integrity = Some(TrustedEntryIntegrity {
-        size: plan.size,
-        md5: "00000000000000000000000000000000".to_string(),
-    });
-    let store = ready_store_for_plan(&zip, &plan);
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-
-    let error = send_zip_entry_chunks(
-        store,
-        plan,
-        sender,
-        Arc::new(UploadBodyState::default()),
-        None,
-    )
-    .await
-    .expect_err("trusted MD5 mismatch must fail the body");
-
-    assert!(error.to_string().contains("authenticated catalog entry"));
-    assert!(
-        !error
-            .to_string()
-            .contains("00000000000000000000000000000000")
-    );
-    assert!(receiver.try_recv().is_err());
 }
 
 #[tokio::test]

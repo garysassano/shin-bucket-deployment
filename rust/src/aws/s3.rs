@@ -23,6 +23,8 @@ use super::sigv4::{
 
 const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 const X_AMZ_CHECKSUM_CRC32: HeaderName = HeaderName::from_static("x-amz-checksum-crc32");
+const X_AMZ_CHECKSUM_ALGORITHM: HeaderName = HeaderName::from_static("x-amz-checksum-algorithm");
+const X_AMZ_CHECKSUM_TYPE: HeaderName = HeaderName::from_static("x-amz-checksum-type");
 const X_AMZ_COPY_SOURCE: HeaderName = HeaderName::from_static("x-amz-copy-source");
 const X_AMZ_COPY_SOURCE_IF_MATCH: HeaderName =
     HeaderName::from_static("x-amz-copy-source-if-match");
@@ -292,6 +294,7 @@ impl S3Client {
         })
     }
 
+    /// Starts an upload whose parts and completed object are checked against CRC32.
     pub(crate) async fn create_multipart_upload(
         &self,
         bucket: &str,
@@ -301,6 +304,8 @@ impl S3Client {
     ) -> Result<String, AwsError> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, header_value("content-type", content_type)?);
+        headers.insert(X_AMZ_CHECKSUM_ALGORITHM, HeaderValue::from_static("CRC32"));
+        headers.insert(X_AMZ_CHECKSUM_TYPE, HeaderValue::from_static("FULL_OBJECT"));
         for (meta_key, meta_value) in metadata {
             let meta_name = HeaderName::from_bytes(format!("x-amz-meta-{meta_key}").as_bytes())
                 .map_err(|err| {
@@ -336,7 +341,7 @@ impl S3Client {
         key: &str,
         upload_id: &str,
         part_number: u32,
-        content_md5_base64: &str,
+        crc32_base64: &str,
         body: Bytes,
     ) -> Result<String, AwsError> {
         let part_num_str = part_number.to_string();
@@ -346,8 +351,8 @@ impl S3Client {
             header_value("content-length", &body.len().to_string())?,
         );
         headers.insert(
-            CONTENT_MD5,
-            header_value("content-md5", content_md5_base64)?,
+            X_AMZ_CHECKSUM_CRC32,
+            header_value("x-amz-checksum-crc32", crc32_base64)?,
         );
         let response = self
             .send_signed(
@@ -374,12 +379,14 @@ impl S3Client {
         Ok(etag)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn complete_multipart_upload(
         &self,
         bucket: &str,
         key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
+        crc32_base64: &str,
         if_match: Option<&str>,
         if_none_match: Option<&str>,
     ) -> Result<PutObjectOutput, AwsError> {
@@ -402,6 +409,11 @@ impl S3Client {
             CONTENT_LENGTH,
             header_value("content-length", &body_bytes.len().to_string())?,
         );
+        headers.insert(
+            X_AMZ_CHECKSUM_CRC32,
+            header_value("x-amz-checksum-crc32", crc32_base64)?,
+        );
+        headers.insert(X_AMZ_CHECKSUM_TYPE, HeaderValue::from_static("FULL_OBJECT"));
         if let Some(etag) = if_match {
             headers.insert(IF_MATCH, header_value("if-match", etag)?);
         }
