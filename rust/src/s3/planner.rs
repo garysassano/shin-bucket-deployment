@@ -291,8 +291,13 @@ async fn plan_copy_sources(
     stats: &DeploymentStats,
 ) -> Result<DeploymentManifest> {
     let mut included = Vec::new();
-    for source_index in 0..request.source_bucket_names.len() {
-        let relative_key = source_basename(&request.source_object_keys[source_index])?;
+    for (source_index, (_, source_object_key)) in request
+        .source_bucket_names
+        .iter()
+        .zip(&request.source_object_keys)
+        .enumerate()
+    {
+        let relative_key = source_basename(source_object_key)?;
         if filters.should_include(&relative_key) {
             included.push((source_index, relative_key));
         } else {

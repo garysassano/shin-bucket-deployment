@@ -4,6 +4,10 @@ This file holds authored release notes for `ShinBucketDeployment` changes that b
 
 ## Unreleased
 
+### Provider build toolchain updated
+
+Provider archives now build with Rust 1.100.1. Their bytes and toolchain provenance change. On upgrade, stack-shared handlers and custom resources advance through the existing ownership-safe replacement path; deployment-scoped handlers update their code in place. The custom-resource wire contract is unchanged.
+
 ## 0.16.0
 
 ### Provider signs its own S3 and CloudFront requests
