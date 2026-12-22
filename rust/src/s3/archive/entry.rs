@@ -981,10 +981,11 @@ fn decode_validated_payload_bytes(
 
     let crc32 = crc32fast::hash(&decoded);
     validate_zip_entry_output(plan, decoded.len() as u64, crc32)?;
-    let mut md5 = Md5::new();
-    md5.update(&decoded);
-    let md5_hex = finalize_digest(md5);
-    plan.validate_trusted_md5(&md5_hex)?;
+    // S3 checks the upload against the authenticated digest; see `send_zip_entry_chunks_inner`.
+    let md5_hex = match &plan.trusted_integrity {
+        Some(integrity) => integrity.md5.clone(),
+        None => finalize_digest(Md5::new_with_prefix(&decoded)),
+    };
     Ok((decoded, md5_hex))
 }
 
@@ -1168,7 +1169,10 @@ async fn send_zip_entry_chunks_inner(
     let mut reader =
         zip_entry_reader_inner(store, std::sync::Arc::clone(&plan), attempt_claim, stats)
             .map_err(boxed_body_error)?;
-    let mut md5 = Md5::new();
+    // An authenticated digest is sent as `Content-MD5`, so S3 rejects a body that differs
+    // from the catalog before any object becomes visible. Hashing the same bytes here would
+    // only repeat that check, at a cost that dominates the CPU time of large uploads.
+    let mut md5 = plan.trusted_integrity.is_none().then(Md5::new);
     let mut crc32 = Crc32Hasher::new();
     let mut bytes = 0_u64;
     let mut frame = BytesMut::with_capacity(ZIP_ENTRY_BODY_CHUNK_BYTES);
@@ -1187,7 +1191,9 @@ async fn send_zip_entry_chunks_inner(
         let next_bytes = bytes.saturating_add(bytes_read as u64);
         validate_zip_entry_size_not_exceeded(&plan, next_bytes).map_err(boxed_body_error)?;
         let read_bytes = &frame[frame_start..];
-        md5.update(read_bytes);
+        if let Some(md5) = md5.as_mut() {
+            md5.update(read_bytes);
+        }
         crc32.update(read_bytes);
         bytes = next_bytes;
 
@@ -1218,10 +1224,9 @@ async fn send_zip_entry_chunks_inner(
     }
 
     validate_zip_entry_output(&plan, bytes, crc32.finalize()).map_err(boxed_body_error)?;
-    let etag_md5 = finalize_digest(md5);
-    plan.validate_trusted_md5(&etag_md5)
-        .map_err(boxed_body_error)?;
-    body_state.record_etag_md5(etag_md5);
+    if let Some(md5) = md5 {
+        body_state.record_etag_md5(finalize_digest(md5));
+    }
 
     // The final frame is also the producer-completion handshake. Release the
     // source reader and all of its entry claims before making that frame

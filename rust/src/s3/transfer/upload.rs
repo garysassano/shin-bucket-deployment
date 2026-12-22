@@ -2,14 +2,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use crc32fast::Hasher as Crc32Hasher;
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use md5::{Digest as Md5Digest, Md5};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::aws::s3::{PutObjectInput, PutObjectOutput, crc32_to_base64, md5_hex_to_base64};
@@ -19,7 +21,7 @@ use crate::deployment::{DeploymentRequest, PutObjectRetryOptions, SourceArchive}
 use crate::diagnostics::{DeploymentStats, SourceFetchPhase, TransferFetchStats};
 use crate::replace::MarkerReplacements;
 use crate::state::AppState;
-use crate::util::{MAX_DIAGNOSTIC_VALUE_BYTES, finalize_digest, lower_hex, sanitize_diagnostic};
+use crate::util::{MAX_DIAGNOSTIC_VALUE_BYTES, finalize_digest, sanitize_diagnostic};
 
 use super::super::archive::block_store::{
     SourceAttemptSnapshot, SourceBlockOptions, SourceBlockStore,
@@ -59,6 +61,8 @@ pub(crate) mod bench;
 const MULTIPART_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 const MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
 const MULTIPART_PART_CONCURRENCY: usize = 8;
+/// Share of the Lambda memory that multipart part buffers may occupy across all entries.
+const MULTIPART_MEMORY_DIVISOR: u64 = 8;
 const MULTIPART_CONTENT_MD5_METADATA_KEY: &str = "shin-content-md5";
 
 pub(super) enum UploadPayload {
@@ -200,6 +204,57 @@ pub(super) struct PutContext<'a> {
     pub(super) work_deadline: Instant,
 }
 
+/// Bounds multipart part buffers for the whole deployment.
+///
+/// The transfer scheduler admits up to `maxConcurrency` entries, and every large entry
+/// buffers complete parts, so an unbounded product would exceed the Lambda memory.
+///
+/// Entries queue for a slot in source order, before their tasks start. The source window
+/// also fills in that order, so the earliest unfinished entry always has a slot and can
+/// release the blocks that later entries wait for. Taking slots from the running tasks, or
+/// sharing individual part buffers, could leave a later entry holding what the earlier one
+/// needs.
+#[derive(Clone)]
+pub(super) struct MultipartLimits {
+    entries: Arc<Semaphore>,
+    parts_per_entry: usize,
+}
+
+impl MultipartLimits {
+    pub(super) fn new(available_memory_mb: u64) -> Self {
+        let (entries, parts_per_entry) = multipart_buffer_limits(available_memory_mb);
+        Self {
+            entries: Arc::new(Semaphore::new(entries)),
+            parts_per_entry,
+        }
+    }
+
+    /// Joins the queue for an entry slot now; the returned future resolves on its turn.
+    pub(super) async fn queue_entry(&self) -> MultipartEntrySlot {
+        let mut slot: MultipartEntrySlot = Box::pin(Arc::clone(&self.entries).acquire_owned());
+        // Tokio serves semaphore waiters in the order in which they were first polled.
+        match futures_util::poll!(&mut slot) {
+            Poll::Ready(permit) => Box::pin(std::future::ready(permit)),
+            Poll::Pending => slot,
+        }
+    }
+}
+
+pub(super) type MultipartEntrySlot =
+    Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
+
+/// Returns `(concurrent large entries, buffered parts per entry)`.
+fn multipart_buffer_limits(available_memory_mb: u64) -> (usize, usize) {
+    let budget_bytes = available_memory_mb.saturating_mul(1024 * 1024) / MULTIPART_MEMORY_DIVISOR;
+    let parts = usize::try_from(budget_bytes / MULTIPART_PART_BYTES as u64)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    (
+        (parts / MULTIPART_PART_CONCURRENCY).max(1),
+        parts.min(MULTIPART_PART_CONCURRENCY),
+    )
+}
+
 pub(in crate::s3) async fn upload_zip_entries(
     state: &AppState,
     archives: &[SourceArchive],
@@ -221,6 +276,7 @@ pub(in crate::s3) async fn upload_zip_entries(
     );
     let task_drain_budget = scheduler.task_drain_budget();
     let spool_limit_bytes = comparison_spool_limit_bytes(request.runtime.max_parallel_transfers);
+    let multipart_limits = MultipartLimits::new(request.runtime.available_memory_mb);
     tracing::info!(
         source_global_budget_bytes = source_budget.limit_bytes(),
         comparison_spool_limit_bytes = spool_limit_bytes,
@@ -304,6 +360,14 @@ pub(in crate::s3) async fn upload_zip_entries(
                 let put_diagnostics = put_diagnostics.clone();
                 let put_retry_coordinator = put_retry_coordinator.clone();
                 let put_retry = request.runtime.put_object_retry.clone();
+                let uses_multipart =
+                    marker_replacements.is_none() && plan.size >= MULTIPART_THRESHOLD_BYTES;
+                let multipart_slot = if uses_multipart {
+                    Some(multipart_limits.queue_entry().await)
+                } else {
+                    None
+                };
+                let parts_per_entry = multipart_limits.parts_per_entry;
                 let stats = Arc::clone(&stats);
 
                 scheduler
@@ -312,9 +376,7 @@ pub(in crate::s3) async fn upload_zip_entries(
                         let outcome = async {
                             // Large marker-free entries use deterministic parallel multipart
                             // upload to saturate the NIC across multiple S3 connections.
-                            if marker_replacements.is_none()
-                                && plan.size >= MULTIPART_THRESHOLD_BYTES
-                            {
+                            if let Some(entry_slot) = multipart_slot {
                                 let put_started = std::time::Instant::now();
                                 let precondition =
                                     destination_write_precondition(destination_object.as_ref());
@@ -328,7 +390,13 @@ pub(in crate::s3) async fn upload_zip_entries(
                                         stats: &stats,
                                         work_deadline: deadlines.work(),
                                     },
-                                    &stats,
+                                    MultipartShared {
+                                        retry_coordinator: Arc::clone(&put_retry_coordinator),
+                                        diagnostics: Arc::clone(&put_diagnostics),
+                                        stats: Arc::clone(&stats),
+                                        parts_per_entry,
+                                    },
+                                    entry_slot,
                                     &task_store,
                                     &plan,
                                     destination_object.as_ref(),
@@ -413,15 +481,25 @@ pub(in crate::s3) async fn upload_zip_entries(
     }
 }
 
+/// Owned handles for the spawned part uploads, which outlive the borrows in `PutContext`.
+struct MultipartShared {
+    retry_coordinator: Arc<RetryCoordinator>,
+    diagnostics: Arc<WriteDiagnostics>,
+    stats: Arc<DeploymentStats>,
+    parts_per_entry: usize,
+}
+
 /// Deterministic parallel 8 MiB multipart upload for large marker-free ZIP entries
 /// (`>= 32 MiB`).
 ///
 /// For cataloged archives where the destination already has a same-sized multipart object,
 /// performs one `HeadObject` probe on `x-amz-meta-shin-content-md5` to skip unchanged
 /// large binaries without reading or transferring a single byte.
+#[allow(clippy::too_many_arguments)]
 async fn upload_large_entry_multipart(
     context: PutContext<'_>,
-    stats: &Arc<DeploymentStats>,
+    shared: MultipartShared,
+    entry_slot: MultipartEntrySlot,
     store: &Arc<SourceBlockStore>,
     plan: &ZipEntryPlan,
     destination_object: Option<&DestinationObject>,
@@ -447,6 +525,10 @@ async fn upload_large_entry_multipart(
         context.stats.add_skipped_object();
         return Ok(());
     }
+
+    let _entry_permit = entry_slot
+        .await
+        .context("multipart entry limit closed unexpectedly")?;
 
     let metadata_storage = plan
         .trusted_integrity
@@ -475,7 +557,7 @@ async fn upload_large_entry_multipart(
 
     let result = drive_multipart_parts_and_complete(
         &context,
-        stats,
+        &shared,
         store,
         plan,
         &upload_id,
@@ -498,7 +580,7 @@ async fn upload_large_entry_multipart(
 
 async fn drive_multipart_parts_and_complete(
     context: &PutContext<'_>,
-    stats: &Arc<DeploymentStats>,
+    shared: &MultipartShared,
     store: &Arc<SourceBlockStore>,
     plan: &ZipEntryPlan,
     upload_id: &str,
@@ -508,34 +590,55 @@ async fn drive_multipart_parts_and_complete(
         Arc::clone(store),
         plan.clone(),
         Some(TransferFetchStats {
-            stats: Arc::clone(stats),
+            stats: Arc::clone(&shared.stats),
             phase: SourceFetchPhase::Put,
         }),
     )?;
 
     let mut full_crc32 = Crc32Hasher::new();
-    let mut full_md5 = Md5::new();
+    // Only an authenticated catalog gives the whole-entry MD5 something to be compared
+    // with. S3 checks every part and the completed object against CRC32 either way.
+    let mut full_md5 = plan.trusted_integrity.is_some().then(Md5::new);
     let mut total_bytes = 0_u64;
     let mut part_number = 0_u32;
-    let mut part_raw_md5s: Vec<(u32, [u8; 16])> = Vec::new();
-    let mut completed_parts: Vec<(u32, String)> = Vec::new();
-    let mut in_flight = FuturesUnordered::new();
+    let mut completed_parts: Vec<CompletedPart> = Vec::new();
+    // Parts run as their own tasks: a future that is only polled from this loop makes no
+    // progress while the loop waits for source bytes or decompresses the next part.
+    // Dropping the set on an early return aborts whatever is still in flight.
+    let mut in_flight: JoinSet<Result<CompletedPart>> = JoinSet::new();
 
     loop {
-        let mut part_buf = Vec::with_capacity(MULTIPART_PART_BYTES);
+        while in_flight.len() >= shared.parts_per_entry {
+            join_part(&mut in_flight, &mut completed_parts).await?;
+        }
+        while let Some(finished) = in_flight.try_join_next() {
+            completed_parts.push(flatten_part(finished)?);
+        }
+
+        let remaining = plan.size.saturating_sub(total_bytes);
+        let capacity = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .clamp(1, MULTIPART_PART_BYTES);
+        let mut part_buf = Vec::with_capacity(capacity);
+        let mut part_crc32 = Crc32Hasher::new();
         while part_buf.len() < MULTIPART_PART_BYTES {
-            let mut chunk = [0_u8; ZIP_ENTRY_READ_CHUNK_BYTES];
-            let max_read = (MULTIPART_PART_BYTES - part_buf.len()).min(chunk.len());
-            let read = reader.read(&mut chunk[..max_read]).await?;
+            let filled = part_buf.len();
+            let read = reader
+                .read_buf(
+                    &mut (&mut part_buf)
+                        .limit(ZIP_ENTRY_READ_CHUNK_BYTES.min(MULTIPART_PART_BYTES - filled)),
+                )
+                .await?;
             if read == 0 {
                 break;
             }
-            let slice = &chunk[..read];
             total_bytes = total_bytes.saturating_add(read as u64);
             validate_zip_entry_size_not_exceeded(plan, total_bytes)?;
-            full_crc32.update(slice);
-            full_md5.update(slice);
-            part_buf.extend_from_slice(slice);
+            let slice = &part_buf[filled..];
+            part_crc32.update(slice);
+            if let Some(md5) = full_md5.as_mut() {
+                md5.update(slice);
+            }
         }
 
         if part_buf.is_empty() {
@@ -543,102 +646,57 @@ async fn drive_multipart_parts_and_complete(
         }
 
         part_number = part_number.saturating_add(1);
-        let raw_md5: [u8; 16] = Md5::digest(&part_buf).into();
-        let part_md5_hex = lower_hex(&raw_md5);
-        let content_md5_b64 = md5_hex_to_base64(&part_md5_hex)
-            .ok_or_else(|| anyhow!("failed to encode part Content-MD5"))?;
-        part_raw_md5s.push((part_number, raw_md5));
-
-        let part_bytes = Bytes::from(part_buf);
-        let s3 = context.destination_s3.clone();
-        let bucket = context.destination_bucket.to_string();
-        let key = plan.destination_key.clone();
-        let uid = upload_id.to_string();
-        let retry = context.retry.clone();
-        let retry_coordinator = context.retry_coordinator;
-        let diagnostics = context.diagnostics;
-        let work_deadline = context.work_deadline;
-
-        in_flight.push(async move {
-            let max_attempts = retry.max_attempts.max(1);
-            for attempt in 1..=max_attempts {
-                if !retry_coordinator
-                    .wait_for_throttle_cooldown_before_deadline(diagnostics, work_deadline)
-                    .await
-                {
-                    return Err(anyhow!(
-                        "destination UploadPart throttle cooldown reached deployment work deadline"
-                    ));
-                }
-                diagnostics.wire_attempts.fetch_add(1, Ordering::Relaxed);
-                match s3
-                    .upload_part(
-                        &bucket,
-                        &key,
-                        &uid,
-                        part_number,
-                        &content_md5_b64,
-                        part_bytes.clone(),
-                    )
-                    .await
-                {
-                    Ok(etag) => {
-                        return Ok((part_number, etag));
-                    }
-                    Err(error) => {
-                        let code = write_error_code(&error);
-                        let throttled = code
-                            .as_deref()
-                            .is_some_and(crate::util::is_throttle_error_code);
-                        diagnostics.record_failure(&error, throttled);
-                        if is_retryable_write_error(&error) && attempt < max_attempts {
-                            if !wait_for_write_retry_before_deadline(
-                                retry_coordinator,
-                                diagnostics,
-                                &retry,
-                                attempt,
-                                throttled,
-                                work_deadline,
-                            )
-                            .await
-                            {
-                                return Err(error.into());
-                            }
-                            diagnostics.retry_attempts.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        return Err(error.into());
-                    }
-                }
-            }
-            Err(anyhow!("UploadPart {part_number} exhausted retries"))
-        });
-
-        if in_flight.len() >= MULTIPART_PART_CONCURRENCY
-            && let Some(finished) = in_flight.next().await
-        {
-            completed_parts.push(finished?);
-        }
+        full_crc32.combine(&part_crc32);
+        in_flight.spawn(upload_part_with_retry(
+            PartUpload {
+                destination_s3: context.destination_s3.clone(),
+                bucket: context.destination_bucket.to_string(),
+                key: plan.destination_key.clone(),
+                upload_id: upload_id.to_string(),
+                part_number,
+                bytes: Bytes::from(part_buf),
+                crc32_base64: crc32_to_base64(part_crc32.finalize()),
+            },
+            context.retry.clone(),
+            Arc::clone(&shared.retry_coordinator),
+            Arc::clone(&shared.diagnostics),
+            context.work_deadline,
+        ));
     }
 
     // Validate the complete entry's size, CRC32, and authenticated MD5 BEFORE completing
     // the multipart upload so corrupted archives can never become visible in S3.
     drop(reader);
-    validate_zip_entry_output(plan, total_bytes, full_crc32.finalize())?;
-    let actual_full_md5 = finalize_digest(full_md5);
-    plan.validate_trusted_md5(&actual_full_md5)?;
-
-    while let Some(finished) = in_flight.next().await {
-        completed_parts.push(finished?);
+    let full_crc32 = full_crc32.finalize();
+    validate_zip_entry_output(plan, total_bytes, full_crc32)?;
+    if let Some(md5) = full_md5 {
+        plan.validate_trusted_md5(&finalize_digest(md5))?;
     }
 
-    completed_parts.sort_by_key(|(num, _)| *num);
-    part_raw_md5s.sort_by_key(|(num, _)| *num);
+    while !in_flight.is_empty() {
+        join_part(&mut in_flight, &mut completed_parts).await?;
+    }
+
+    completed_parts.sort_by_key(|part| part.number);
+    // S3 has checked the part bytes against their CRC32, so under SSE-S3 each returned part
+    // ETag is the part's MD5 and the object ETag is the MD5 of those digests.
     let mut compound = Md5::new();
-    for (_, raw) in &part_raw_md5s {
-        compound.update(raw);
+    for part in &completed_parts {
+        compound.update(part_etag_md5(&part.etag).ok_or_else(|| {
+            anyhow!(
+                "destination UploadPart {} for {} returned ETag {}, which is not an MD5; destination objects must use SSE-S3",
+                part.number,
+                sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES),
+                sanitize_diagnostic(&part.etag, MAX_DIAGNOSTIC_VALUE_BYTES),
+            )
+        })?);
     }
-    let expected_multipart_etag = format!("{}-{}", finalize_digest(compound), part_raw_md5s.len());
+    let expected_multipart_etag =
+        format!("{}-{}", finalize_digest(compound), completed_parts.len());
+    let completed_parts = completed_parts
+        .into_iter()
+        .map(|part| (part.number, part.etag))
+        .collect::<Vec<_>>();
 
     let (if_match, if_none_match) = match precondition {
         Some(DestinationWritePrecondition::IfMatch(etag)) => (Some(etag.as_str()), None),
@@ -652,6 +710,7 @@ async fn drive_multipart_parts_and_complete(
             &plan.destination_key,
             upload_id,
             &completed_parts,
+            &crc32_to_base64(full_crc32),
             if_match,
             if_none_match,
         )
@@ -663,6 +722,15 @@ async fn drive_multipart_parts_and_complete(
             )
         })?;
 
+    if let Some(encryption) = output.server_side_encryption.as_deref()
+        && encryption != "AES256"
+    {
+        return Err(anyhow!(
+            "destination CompleteMultipartUpload for {} used server-side encryption {}; destination objects must use SSE-S3",
+            sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES),
+            sanitize_diagnostic(encryption, MAX_DIAGNOSTIC_VALUE_BYTES),
+        ));
+    }
     if let Some(actual_etag) = output.etag.as_deref().and_then(normalize_etag)
         && actual_etag != expected_multipart_etag
     {
@@ -675,6 +743,113 @@ async fn drive_multipart_parts_and_complete(
 
     context.stats.add_uploaded_object(total_bytes);
     Ok(())
+}
+
+struct PartUpload {
+    destination_s3: S3Client,
+    bucket: String,
+    key: String,
+    upload_id: String,
+    part_number: u32,
+    bytes: Bytes,
+    crc32_base64: String,
+}
+
+#[derive(Debug)]
+struct CompletedPart {
+    number: u32,
+    etag: String,
+}
+
+fn part_etag_md5(etag: &str) -> Option<[u8; 16]> {
+    let digest = normalize_etag(etag)?;
+    let (pairs, []) = digest.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    let pairs: &[[u8; 2]; 16] = pairs.try_into().ok()?;
+    let mut md5 = [0_u8; 16];
+    for (byte, hex) in md5.iter_mut().zip(pairs) {
+        *byte = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+    }
+    Some(md5)
+}
+
+fn flatten_part(
+    joined: std::result::Result<Result<CompletedPart>, tokio::task::JoinError>,
+) -> Result<CompletedPart> {
+    joined.context("multipart part upload task failed")?
+}
+
+async fn join_part(
+    in_flight: &mut JoinSet<Result<CompletedPart>>,
+    completed: &mut Vec<CompletedPart>,
+) -> Result<()> {
+    if let Some(finished) = in_flight.join_next().await {
+        completed.push(flatten_part(finished)?);
+    }
+    Ok(())
+}
+
+async fn upload_part_with_retry(
+    part: PartUpload,
+    retry: PutObjectRetryOptions,
+    retry_coordinator: Arc<RetryCoordinator>,
+    diagnostics: Arc<WriteDiagnostics>,
+    work_deadline: Instant,
+) -> Result<CompletedPart> {
+    let number = part.part_number;
+    let max_attempts = retry.max_attempts.max(1);
+    for attempt in 1..=max_attempts {
+        if !retry_coordinator
+            .wait_for_throttle_cooldown_before_deadline(diagnostics.as_ref(), work_deadline)
+            .await
+        {
+            return Err(anyhow!(
+                "destination UploadPart throttle cooldown reached deployment work deadline"
+            ));
+        }
+        diagnostics.wire_attempts.fetch_add(1, Ordering::Relaxed);
+        let error = match part
+            .destination_s3
+            .upload_part(
+                &part.bucket,
+                &part.key,
+                &part.upload_id,
+                number,
+                &part.crc32_base64,
+                part.bytes.clone(),
+            )
+            .await
+        {
+            Ok(etag) => return Ok(CompletedPart { number, etag }),
+            Err(error) => error,
+        };
+        let throttled = write_error_code(&error)
+            .as_deref()
+            .is_some_and(crate::util::is_throttle_error_code);
+        diagnostics.record_failure(&error, throttled);
+        if !is_retryable_write_error(&error)
+            || attempt == max_attempts
+            || !wait_for_write_retry_before_deadline(
+                &retry_coordinator,
+                &diagnostics,
+                &retry,
+                attempt,
+                throttled,
+                work_deadline,
+            )
+            .await
+        {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to upload part {number} of {}",
+                    sanitize_diagnostic(&part.key, MAX_DIAGNOSTIC_VALUE_BYTES)
+                )
+            });
+        }
+        diagnostics.retry_attempts.fetch_add(1, Ordering::Relaxed);
+    }
+    Err(anyhow!("UploadPart {number} exhausted retries"))
 }
 
 pub(super) fn catalog_skips_zip_entry(
@@ -1018,6 +1193,14 @@ pub(super) async fn upload_payload(
                     );
                     last_error = Some(error);
                     continue;
+                }
+                if code.as_deref() == Some("BadDigest") && content_md5.is_some() {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "source bytes for {} do not match their expected MD5",
+                            sanitize_diagnostic(destination_key, MAX_DIAGNOSTIC_VALUE_BYTES)
+                        )
+                    });
                 }
                 return Err(error).with_context(|| {
                     format!(

@@ -4,7 +4,7 @@ This document is the source of truth for the current `ShinBucketDeployment` prov
 
 ## Runtime Shape
 
-`ShinBucketDeployment` is a Rust-backed CDK custom resource for S3 static asset deployment. It accepts upstream CDK `ISource` implementations while using a Shin-owned grouped configuration API and direct AWS SDK operations instead of the upstream AWS CLI sync path.
+`ShinBucketDeployment` is a Rust-backed CDK custom resource for S3 static asset deployment. It accepts upstream CDK `ISource` implementations while using a Shin-owned grouped configuration API and its own signed S3 and CloudFront requests instead of the upstream AWS CLI sync path.
 
 The public configuration has seven root components: `sources`, `destination`, `sourceProcessing`, `providerLambda`, `transfer`, `cloudfrontInvalidation`, and `destinationLifecycle`. These groups are plain configuration values. They do not create constructs, scopes, child IDs, Lambda functions, or protocol objects.
 
@@ -60,16 +60,16 @@ Fixed ZIP entry streaming defaults keep per-transfer memory bounded:
 
 The default provider Lambda memory is 2048 MiB and pairs with 64 maximum transfers. The runtime reads `AWS_LAMBDA_FUNCTION_MEMORY_SIZE`; the custom-resource payload is not trusted as the memory source. Half of the actual memory becomes the default invocation-global ZIP planning and source-block cap, leaving the other half for runtime, SDK, transfer, marker, and manifest allocations. Tune memory and concurrency against the actual workload, using [benchmark.md](benchmark.md) for measured comparisons. Lambda bills memory x duration, so a faster deploy is not automatically cheaper; cost-sensitive deployments that tolerate slower deploys should set `providerLambda.memorySize` explicitly.
 
-| Example budget at 1024 MiB / 32 transfers                |                                                            Approximate budget |
-| -------------------------------------------------------- | ----------------------------------------------------------------------------: |
-| Invocation-global ZIP planning and source block cap      |                                                                       512 MiB |
-| Adaptive local-window runtime/base reserve               |                                                                        64 MiB |
-| Adaptive local-window transfer reserve, `32 * 12 MiB`    |                                                                       384 MiB |
-| Adaptive local-window in-flight GET reserve, `4 * 8 MiB` |                                                                        32 MiB |
-| Adaptive local-window ZIP metadata reserve               |                                                                2 KiB per file |
-| Derived per-archive source window for a large ZIP        | About 32 MiB minus the file reserve, still governed by the 512 MiB global cap |
+| Example budget at 1024 MiB / 32 transfers                |                                                             Approximate budget |
+| -------------------------------------------------------- | -----------------------------------------------------------------------------: |
+| Invocation-global ZIP planning and source block cap      |                                                                        512 MiB |
+| Adaptive local-window runtime/base reserve               |                                                                         64 MiB |
+| Adaptive local-window transfer reserve, `32 * 3 MiB`     |                                                                         96 MiB |
+| Adaptive local-window in-flight GET reserve, `4 * 8 MiB` |                                                                         32 MiB |
+| Adaptive local-window ZIP metadata reserve               |                                                                 2 KiB per file |
+| Derived per-archive source window for a large ZIP        | About 320 MiB minus the file reserve, still governed by the 512 MiB global cap |
 
-The explicit streaming buffers are small enough to fit inside the transfer worker reserve: each active marker-free upload stream uses about 64 KiB read buffer, 64 KiB held-back validation buffer, 256 KiB body assembly buffer, and up to 1 MiB of queued body frames. Non-spooled marker uploads add a bounded replacement pipe, one held-back output frame, and at most `longest marker token - 1` bytes of input carry. Comparison may retain a complete small decoded entry or replaced output within the separate 16 MiB deployment-wide spool budget; larger outputs remain streaming. At 32 active marker-free transfers, entry stream buffering is roughly 44 MiB. Planning is sequential and releases its source-budget permit before transfer block scheduling; authenticated-catalog planning also reserves enough headroom for its source block. Each archive derives a local window from the shared budget and its file count, but local windows do not reserve independent memory. The local window bounds speculative scheduler prefetch and ordinary demand reads. When a body replay reactivates a released or failed earlier block, that specific demand fetch may borrow unused invocation-global permits instead of stalling behind later prefetched blocks that fill the local window. Pending fetches acquire fair 4 KiB-granularity permits from one invocation-wide semaphore; fetching and ready blocks retain those permits until all claims release them, so the invocation-global cap remains the hard aggregate bound. Failure and deadline cancellation drop permits and wake global and local waiters. For small archives, the source window is clamped down to the actual source ZIP size, so observed RSS is much lower than the worst-case budget.
+The explicit streaming buffers are small enough to fit inside the transfer worker reserve: each active marker-free upload stream uses about 64 KiB read buffer, 64 KiB held-back validation buffer, 256 KiB body assembly buffer, and up to 1 MiB of queued body frames. Non-spooled marker uploads add a bounded replacement pipe, one held-back output frame, and at most `longest marker token - 1` bytes of input carry. Comparison may retain a complete small decoded entry or replaced output within the separate 16 MiB deployment-wide spool budget; larger outputs remain streaming. At 32 active marker-free transfers, entry stream buffering is roughly 44 MiB. Files of 32 MiB or more buffer whole 8 MiB parts instead, up to 8 per file. One eighth of the Lambda memory bounds these buffers across the deployment, so 1024 MiB uploads two such files at a time and 2048 MiB four; further files wait their turn in source order. Planning is sequential and releases its source-budget permit before transfer block scheduling; authenticated-catalog planning also reserves enough headroom for its source block. Each archive derives a local window from the shared budget and its file count, but local windows do not reserve independent memory. The local window bounds speculative scheduler prefetch and ordinary demand reads. When a body replay reactivates a released or failed earlier block, that specific demand fetch may borrow unused invocation-global permits instead of stalling behind later prefetched blocks that fill the local window. Pending fetches acquire fair 4 KiB-granularity permits from one invocation-wide semaphore; fetching and ready blocks retain those permits until all claims release them, so the invocation-global cap remains the hard aggregate bound. Failure and deadline cancellation drop permits and wake global and local waiters. For small archives, the source window is clamped down to the actual source ZIP size, so observed RSS is much lower than the worst-case budget.
 
 Adaptive source window formula:
 
@@ -82,7 +82,7 @@ sourceGetConcurrency = clamp(actualMemoryMiB / 256, 1, 8)
 
 reservedBytes =
   64 MiB
-  + (maxConcurrency * 12 MiB)
+  + (maxConcurrency * 3 MiB)
   + (zipFileCount * 2 KiB)
   + (sourceGetConcurrency * sourceBlockBytes)
 
@@ -250,7 +250,7 @@ These lifecycle improvements are in addition to the existing Rust/SDK data path:
 
 For `extract=true`:
 
-1. Read the source ZIP's length, `ETag`, and final metadata-scan chunk (at most 256 KiB) with one suffix-range `GetObject`. Archives are planned one at a time, but the next archive's suffix read runs while the current archive is planned.
+1. Read the source ZIP's length, `ETag`, and final metadata-scan chunk (at most 512 KiB) with one suffix-range `GetObject`. Archives are planned one at a time, but the next archive's suffix read runs while the current archive is planned.
 2. Locate and validate classic or ZIP64 end records, starting from the suffix bytes and reading further back with ranged `GetObject` only when needed, reject impossible entry counts, estimate parser and decoded metadata memory, and reserve it from the invocation-global source budget before parser allocation. Central-directory bytes the end-record search did not load are fetched as one exact range, and the parser reuses every fetched byte.
 3. Read and validate the bound central directory. Local entry spans end at the next local header or the directory start rather than using central-header extra-field lengths.
 4. Walk central-directory entries and apply include and exclude filters.
@@ -347,6 +347,8 @@ Source buckets must be in the same AWS Region as the provider Lambda. The provid
 For a trusted source, planning requires exactly one v1 catalog and rejects any reserved v2 entry. Both compressed and uncompressed catalog sizes are limited to 64 MiB. The provider validates the catalog entry size and CRC32, hashes its exact decompressed bytes with SHA-256, compares that digest with the template, and parses with unknown fields denied. Catalog paths must be unique and already canonical; sizes and lowercase MD5s must be well formed; and catalog entries must map one-to-one to every non-directory, non-catalog ZIP entry. These checks finish before destination listing or mutation.
 
 Authenticating the catalog fixes every per-file size and MD5 in the template's trust boundary. When a trusted entry is read for comparison, direct upload, changed upload, retry/replay, or either marker pass, the provider computes MD5 alongside its existing size and CRC32 checks and compares it with the authenticated entry. The direct streaming body retains its last pending chunk until all checks succeed. A mismatch therefore makes the request body fail before S3 can commit that object.
+
+Each decoded entry is checked against its authenticated MD5 before its object becomes visible. For a single `PutObject` without deploy-time values, S3 performs that check: the provider sends the catalog digest as `Content-MD5`, and S3 rejects a different body with `BadDigest`. The provider hashes the entry itself where S3 cannot compare it, which is for comparison reads, marker replacement and multipart uploads. Size and CRC32 are always checked in the provider. Multipart parts carry a CRC32 that S3 checks, and completion carries the CRC32 of the whole entry, which S3 checks against the assembled object.
 
 This design deliberately relies on MD5 second-preimage resistance for source entry authentication after the SHA-256 catalog binding. It does not add a per-file SHA-256 field. Destination sparse skips still compare authenticated size/MD5 with the `ETag` exposed by `ListObjectsV2`; the design does not make destination ETags collision-resistant or change the limitations of multipart and encrypted-object ETags.
 

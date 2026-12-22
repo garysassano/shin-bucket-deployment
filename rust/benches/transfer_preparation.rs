@@ -201,7 +201,9 @@ fn check_corruption(runtime: &Runtime, fixture: &Fixture) {
                 }
                 _ => unreachable!(),
             }
-            let bench = TransferBench::new(&damaged, true, operation).unwrap();
+            let bench = TransferBench::new(&damaged, true, operation)
+                .unwrap()
+                .enforcing_content_md5();
             assert!(
                 runtime.block_on(bench.run(None)).is_err(),
                 "{operation:?} accepted {corruption}"

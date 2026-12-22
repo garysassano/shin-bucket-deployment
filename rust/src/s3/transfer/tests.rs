@@ -10,9 +10,10 @@ use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 
+use crate::aws::s3::crc32_to_base64;
 use crate::aws::{
-    AwsConfig, AwsError, DispatchFailureKind, HttpBody, HttpClient, ReplayEvent, S3Client,
-    StaticReplayClient,
+    AwsConfig, AwsError, DispatchFailureKind, HttpBody, HttpClient, RecordedRequest, ReplayEvent,
+    S3Client, StaticReplayClient,
 };
 
 use super::super::destination::{
@@ -34,7 +35,7 @@ use crate::s3::archive::tests::{
 };
 use crate::s3::planner::{CopyPlan, ZipEntryPlan};
 use crate::s3::source_window_bytes_for_archive;
-use crate::state::test_app_state_with_replay;
+use crate::state::{test_app_state_with_http, test_app_state_with_replay};
 use crate::util::{duration_ms, finalize_digest};
 use md5::{Digest as Md5Digest, Md5};
 use std::time::Duration;
@@ -51,9 +52,9 @@ use super::diagnostics::{
     serialize_put_attempt_failure, write_error_kind,
 };
 use super::upload::{
-    COMPARISON_SPOOL_TOTAL_BUDGET_BYTES, PutContext, UploadPayload, catalog_skips_zip_entry,
-    comparison_spool_limit_bytes, compile_marker_replacements, digest_async_reader, md5_hex,
-    payload_body, prepare_zip_entry_upload, read_async_reader_to_vec,
+    COMPARISON_SPOOL_TOTAL_BUDGET_BYTES, MultipartLimits, PutContext, UploadPayload,
+    catalog_skips_zip_entry, comparison_spool_limit_bytes, compile_marker_replacements,
+    digest_async_reader, md5_hex, payload_body, prepare_zip_entry_upload, read_async_reader_to_vec,
     should_compare_marker_free_entry, upload_payload,
 };
 
@@ -1646,6 +1647,224 @@ async fn trusted_md5_is_checked_for_comparison_and_marker_materialization_reads(
         assert!(!message.contains("00000000000000000000000000000000"));
         assert!(!message.contains(&md5_hex(bytes)));
         assert!(!message.contains("authenticated bytes"));
+    }
+}
+
+/// Deploys one entry of `size` zero bytes against an S3 double that checks part checksums,
+/// and returns the result with the requests in arrival order.
+async fn deploy_large_entry(
+    size: usize,
+    entry_md5: Option<String>,
+    completed_encryption: &'static str,
+) -> (Result<()>, Vec<RecordedRequest>) {
+    let content = vec![0_u8; size];
+    let zip = zip_from_entry("large.bin", &content);
+    let mut plan = zip_plan_from_archive(&zip, "large.bin");
+    plan.trusted_integrity = entry_md5.map(|md5| TrustedEntryIntegrity {
+        size: plan.size,
+        md5,
+    });
+    let requests = Arc::new(Mutex::new(Vec::<RecordedRequest>::new()));
+    let recorded = Arc::clone(&requests);
+    let source_zip = zip.clone();
+    let http = HttpClient::from_handler(move |request| {
+        recorded.lock().unwrap().push(request.clone());
+        let uri = request.uri();
+        let ok = Response::builder().status(200);
+        let response = match request.method() {
+            "GET" => {
+                let range = request.headers().get("range").unwrap().to_string();
+                let (start, end) = range
+                    .strip_prefix("bytes=")
+                    .and_then(|range| range.split_once('-'))
+                    .unwrap();
+                let (start, end) = match start.parse::<usize>() {
+                    Ok(start) => (start, end.parse::<usize>().unwrap()),
+                    Err(_) => (
+                        source_zip.len().saturating_sub(end.parse().unwrap()),
+                        source_zip.len() - 1,
+                    ),
+                };
+                Response::builder()
+                    .status(206)
+                    .header("content-length", end + 1 - start)
+                    .header(
+                        "content-range",
+                        format!("bytes {start}-{end}/{}", source_zip.len()),
+                    )
+                    .header("etag", "\"test-source-etag\"")
+                    .body(HttpBody::from(source_zip[start..=end].to_vec()))
+            }
+            "POST" if uri.ends_with("?uploads=") => ok.body(HttpBody::from(
+                "<InitiateMultipartUploadResult><UploadId>upload</UploadId></InitiateMultipartUploadResult>",
+            )),
+            "PUT" => {
+                assert_eq!(
+                    request.headers().get("x-amz-checksum-crc32"),
+                    Some(crc32_to_base64(crc32fast::hash(request.body_bytes())).as_str())
+                );
+                ok.header("etag", format!("\"{}\"", md5_hex(request.body_bytes())))
+                    .body(HttpBody::empty())
+            }
+            "POST" => ok
+                .header("x-amz-server-side-encryption", completed_encryption)
+                .body(HttpBody::from("<CompleteMultipartUploadResult/>")),
+            "DELETE" => Response::builder().status(204).body(HttpBody::empty()),
+            method => panic!("unexpected {method} {uri}"),
+        };
+        response.unwrap()
+    });
+    let state = test_app_state_with_http(http);
+    let stats = Arc::new(DeploymentStats::default());
+    let source = prepare_source_zip(&state, "source", "source.zip", SOURCE_TAIL_BYTES)
+        .await
+        .expect("source metadata read succeeds")
+        .source;
+    let mut request = DeploymentRequest::for_test();
+    request.extract = true;
+    let result = upload_zip_entries(
+        &state,
+        &[SourceArchive { source, tail: None }],
+        &request,
+        BTreeMap::from([(0_usize, vec![plan])]),
+        &HashMap::new(),
+        SourceByteBudget::new(256 * 1024 * 1024, Arc::clone(&stats), false)
+            .expect("valid test source budget"),
+        TransferExecution {
+            stats,
+            deadlines: InvocationDeadlines::from_remaining_at(
+                TokioInstant::now(),
+                Duration::from_secs(120),
+            ),
+        },
+    )
+    .await;
+    let requests = std::mem::take(&mut *requests.lock().unwrap());
+    (result, requests)
+}
+
+#[tokio::test]
+async fn large_entries_upload_as_parts_bound_to_the_source_crc32() {
+    let size = 33 * 1024 * 1024;
+    let content = vec![0_u8; size];
+    let (result, requests) = deploy_large_entry(size, Some(md5_hex(&content)), "AES256").await;
+    result.expect("a valid large entry should upload");
+
+    let writes = requests
+        .iter()
+        .filter(|request| request.method() != "GET")
+        .collect::<Vec<_>>();
+    let create = writes.first().unwrap();
+    assert_eq!(
+        create.headers().get("x-amz-checksum-algorithm"),
+        Some("CRC32")
+    );
+    let mut parts = writes
+        .iter()
+        .filter(|request| request.method() == "PUT")
+        .map(|request| (request.uri(), request.body_bytes().len()))
+        .collect::<Vec<_>>();
+    parts.sort_unstable();
+    assert_eq!(parts.len(), 5);
+    assert_eq!(parts.iter().map(|(_, len)| len).sum::<usize>(), size);
+    let complete = writes.last().unwrap();
+    assert_eq!(complete.method(), "POST");
+    assert_eq!(
+        complete.headers().get("x-amz-checksum-crc32"),
+        Some(crc32_to_base64(crc32fast::hash(&content)).as_str())
+    );
+    assert_eq!(
+        complete.headers().get("x-amz-checksum-type"),
+        Some("FULL_OBJECT")
+    );
+    assert_eq!(complete.headers().get("if-none-match"), Some("*"));
+}
+
+#[tokio::test]
+async fn a_large_entry_that_differs_from_its_catalog_is_aborted_before_completion() {
+    let wrong_md5 = "00000000000000000000000000000000".to_string();
+    let (result, requests) = deploy_large_entry(33 * 1024 * 1024, Some(wrong_md5), "AES256").await;
+    let message = format!("{:#}", result.expect_err("a catalog mismatch must fail"));
+    assert!(message.contains("authenticated catalog entry"), "{message}");
+    assert_eq!(requests.last().unwrap().method(), "DELETE");
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.method() == "POST" && request.uri().contains("uploadId="))
+    );
+}
+
+#[tokio::test]
+async fn a_large_entry_must_be_stored_with_sse_s3() {
+    let (result, _) = deploy_large_entry(33 * 1024 * 1024, None, "aws:kms").await;
+    let message = format!("{:#}", result.expect_err("SSE-KMS must fail"));
+    assert!(message.contains("must use SSE-S3"), "{message}");
+}
+
+#[tokio::test]
+async fn multipart_slots_are_granted_in_queue_order() {
+    // 512 MiB leaves room for the part buffers of a single entry.
+    let limits = MultipartLimits::new(512);
+    let first = limits.queue_entry().await;
+    let mut second = limits.queue_entry().await;
+    let mut third = limits.queue_entry().await;
+
+    let first = first.await.expect("first slot");
+    assert!(futures_util::poll!(&mut third).is_pending());
+    assert!(futures_util::poll!(&mut second).is_pending());
+    drop(first);
+    assert!(futures_util::poll!(&mut third).is_pending());
+    drop(second.await.expect("second slot"));
+    third.await.expect("third slot").forget();
+}
+
+/// S3, not the provider, compares a cataloged single upload with its authenticated MD5.
+#[tokio::test]
+async fn a_cataloged_put_is_bound_to_its_catalog_digest_by_s3() {
+    for size in [1024, 512 * 1024] {
+        let zip = zip_from_entry("tampered.bin", &vec![7_u8; size]);
+        let mut plan = zip_plan_from_archive(&zip, "tampered.bin");
+        plan.trusted_integrity = Some(TrustedEntryIntegrity {
+            size: plan.size,
+            md5: "00000000000000000000000000000000".to_string(),
+        });
+        let store = ready_store_for_plan_with_claims(&zip, &plan, 1);
+        let stats = Arc::new(DeploymentStats::default());
+        let payload = prepare_zip_entry_upload(&store, &plan, None, None, &stats, 0)
+            .await
+            .expect("S3 performs the digest check")
+            .expect("a new object is uploaded");
+        let replay = StaticReplayClient::new(vec![error_event(400, "BadDigest")]);
+        let client = replay_s3_client(replay.clone());
+        let retry = PutObjectRetryOptions {
+            max_attempts: 3,
+            ..test_retry_options()
+        };
+
+        let error = upload_payload(
+            PutContext {
+                destination_s3: &client,
+                destination_bucket: "destination",
+                retry: &retry,
+                retry_coordinator: &RetryCoordinator::new(),
+                diagnostics: &WriteDiagnostics::default(),
+                stats: &stats,
+                work_deadline: test_work_deadline(),
+            },
+            "tampered.bin",
+            payload,
+            None,
+        )
+        .await
+        .expect_err("S3 rejects bytes that differ from the catalog");
+
+        assert!(format!("{error:#}").contains("do not match their expected MD5"));
+        let requests = replay.actual_requests().collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1, "a digest mismatch is not retried");
+        assert_eq!(
+            requests[0].headers().get("content-md5"),
+            Some("AAAAAAAAAAAAAAAAAAAAAA==")
+        );
     }
 }
 
