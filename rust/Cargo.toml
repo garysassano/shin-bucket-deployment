@@ -18,14 +18,6 @@ name = "shin_bucket_deployment_handler"
 path = "src/lib.rs"
 test = false
 
-# cargo-machete resolves usage by the Cargo package name and does not follow the
-# hyphen-to-underscore rename, so it reports `md-5` as unused even though
-# `src/replace.rs` imports it as `md5::{Digest as Md5Digest, Md5}`. Ignore it here
-# rather than leaving a standing false positive that trains the reader to skip the
-# tool's output.
-[package.metadata.cargo-machete]
-ignored = ["md-5"]
-
 # The crate contains no `unsafe` and has no reason to: it is a trust-boundary parser
 # for attacker-influenceable ZIP archives, and every hot path is already expressed in
 # safe code. `forbid` rather than `deny` so the guard cannot be switched off locally by

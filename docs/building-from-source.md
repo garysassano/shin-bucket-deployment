@@ -38,7 +38,7 @@ After the bootstrap archives exist, run the same local contributor gates through
 pnpm check
 ```
 
-The aggregate check covers TypeScript build, package output, strict type checking, Biome, unit tests, Rust formatting, Clippy, Rust tests, npm and Cargo audits, cargo-deny, actionlint, Taplo, the package contract, and verification scenario synthesis. Individual scripts remain available when iterating on one area.
+The aggregate check covers TypeScript build, package output, strict type checking, Biome, unit tests, Rust formatting, Clippy, Rust tests, npm and Cargo audits, cargo-deny, arbitre, Taplo, the package contract, and verification scenario synthesis. Individual scripts remain available when iterating on one area.
 
 The check starts with `pnpm verify:bootstrap-assets` and stops before the longer gates when either required archive or its `build-provenance.json` is missing. Run `pnpm build:bootstrap` to prepare both architectures.
 
