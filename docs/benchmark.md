@@ -6,6 +6,25 @@ Runbooks, evidence collection rules, schema guidance, and sanitization rules liv
 
 Provider-summary schema-5 result rows, their generated reports, and their chart live in `archive/` and are not current evidence.
 
+## 0.17.0 provider performance decision
+
+Accept the upload digest change ([#262](https://github.com/garysassano/shin-bucket-deployment/pull/262)) and the cleanup and listing change ([#263](https://github.com/garysassano/shin-bucket-deployment/pull/263)). Canonical run `448771d6` at `4fbdc6c` is compared with run `e71acce4` at `f624ab2` (`0.16.0`), with five repetitions each and no throttled, retried or failed `PutObject` attempts. The new run also includes the Rust 1.100.1 toolchain. The runs were made on different days, so differences of a few milliseconds are not attributable to the provider.
+
+| Shin provider median, before → after | 1024 MiB / 32            | 2048 MiB / 64            |
+| ------------------------------------ | ------------------------ | ------------------------ |
+| `large-few` `cold-create`            | 1.613 → 1.187 s (−26.4%) | 1.085 → 0.980 s (−9.7%)  |
+| `mixed` `cold-create`                | 1.022 → 0.879 s (−14.0%) | 0.656 → 0.617 s (−5.9%)  |
+| `tiny-many` `cold-create`            | 2.388 → 2.385 s (−0.1%)  | 1.318 → 1.340 s (+1.7%)  |
+| `large-few` `pruned-update`          | 0.464 → 0.397 s (−14.4%) | 0.407 → 0.383 s (−5.9%)  |
+| `mixed` `pruned-update`              | 0.580 → 0.440 s (−24.1%) | 0.561 → 0.341 s (−39.2%) |
+| `tiny-many` `pruned-update`          | 0.797 → 0.536 s (−32.7%) | 0.747 → 0.497 s (−33.5%) |
+
+Of the 24 cells, 16 are faster and eight are slower. Two are more than 3% slower: `mixed` 1024 MiB `unchanged-update` (0.194 → 0.209 s, +7.7%) and `large-few` 2048 MiB `changed-update` (0.334 → 0.347 s, +3.9%), with overlapping ranges in both. The added time is in planning, which waits on the first source read, and in the CloudFormation callback; neither changed. Interleaved comparisons of the two providers on AWS did not reproduce either increase: `mixed` 1024 MiB `unchanged-update` measured 164 → 158 ms on arm64 (six runs each) and `large-few` 2048 MiB `changed-update` 290 → 289 ms.
+
+`large-few` 2048 MiB `cold-create` varies more than before (0.846–1.341 s against 1.065–1.154 s). A separate interleaved comparison with 40 runs of each provider measured medians of 1.061 → 0.964 s and found runs above 1.23 s in both, six before and five after.
+
+An earlier canonical attempt at the same commit, `cce7e955`, is excluded. One repetition stopped after its first group of stacks because the runner could not confirm that a deleted stack was absent, so the run was incomplete and was never published. Its four complete repetitions gave a slower `large-few` 2048 MiB `cold-create` median, 1.200 s, which prompted the 40-run comparison.
+
 ## Rust lockfile refresh decision
 
 Accept the [#243](https://github.com/garysassano/shin-bucket-deployment/pull/243) lockfile refresh (`aws-sdk-s3` 1.149.0, `aws-sdk-cloudfront` 1.133.0, `async-compression` 0.4.48, `flate2` 1.1.10 with `miniz_oxide` 0.9.1, `reqwest` 0.13.5) as a performance-neutral maintenance update. The [complete comparison](../benchmarks/rust-lockfile-refresh-comparison.md) pairs canonical run `98c176b7` at `0409b76` with run `082cd0d2` at `61df471`. The two measured commits differ in no Shin provider input other than `rust/Cargo.lock`, and both use the arm64 upstream baseline with `aws-cdk-lib` 2.270.0.
