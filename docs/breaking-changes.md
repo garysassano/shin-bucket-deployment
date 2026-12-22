@@ -8,6 +8,12 @@ This file holds authored release notes for `ShinBucketDeployment` changes that b
 
 Provider archives now build with Rust 1.100.1. Their bytes and toolchain provenance change. On upgrade, stack-shared handlers and custom resources advance through the existing ownership-safe replacement path; deployment-scoped handlers update their code in place. The custom-resource wire contract is unchanged.
 
+### Small cleanups delete objects individually
+
+Stale-object, previous-namespace and on-delete cleanup now sends one `DeleteObject` request per key for up to 1,000 keys, instead of `DeleteObjects` batches. It needs no new permissions, and S3 does not charge for DELETE requests.
+
+Affected: tools that count or filter S3 server access log entries or CloudTrail data events see one `DeleteObject` event per key where they saw a few `DeleteObjects` events.
+
 ## 0.16.0
 
 ### Provider signs its own S3 and CloudFront requests
