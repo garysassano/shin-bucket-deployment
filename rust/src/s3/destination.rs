@@ -23,10 +23,13 @@ use crate::state::AppState;
 use super::retry::{RetryCoordinator, RetryDiagnostics, is_retryable_http_status};
 
 const MAX_RETAINED_DELETION_KEY_BYTES: usize = 4 * 1024 * 1024;
-/// `DeleteObjects` accepts at most 1,000 keys per request; smaller concurrent sub-batches
-/// dramatically reduce tail latency on S3 because DELETE requests are free ($0.00) and
-/// fan out across multiple S3 front-end nodes in parallel.
-const DELETE_OBJECTS_MAX_KEYS: usize = 1_000;
+/// Up to this many keys are deleted with one `DeleteObject` request each. S3 works through
+/// the keys of a `DeleteObjects` request almost one after another (16 keys take about
+/// 250 ms), while a single delete takes about 20 ms and DELETE requests are free.
+const SINGLE_DELETE_MAX_KEYS: usize = 1_000;
+const SINGLE_DELETE_CONCURRENCY: usize = 64;
+/// Larger cleanups batch keys so they stay below the per-prefix S3 request rate.
+const DELETE_OBJECTS_BATCH_KEYS: usize = 250;
 const DELETE_OBJECTS_CONCURRENCY: usize = 16;
 
 pub(super) struct DestinationPlan {
@@ -424,9 +427,10 @@ fn process_destination_list_page(
     }
 }
 
-/// Manifest keys per concurrent listing range; splitting from 1,600+ keys lets multi-page
-/// deployments like `tiny-many` (2,584 keys) list pages 2+ in parallel in 1 RTT.
-const LISTING_SEGMENT_MANIFEST_KEYS: usize = 800;
+/// Manifest keys per concurrent listing range. `ListObjectsV2` latency grows with the keys
+/// returned (about 75 ms for 1,000 keys and 30 ms for 250), so several small ranges finish
+/// well before one full page.
+const LISTING_SEGMENT_MANIFEST_KEYS: usize = 250;
 const MAX_LISTING_SEGMENTS: usize = 16;
 
 #[cfg(test)]
@@ -980,23 +984,6 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-/// Chooses the `DeleteObjects` batch size for a list of `total_keys`.
-///
-/// S3 processes a single large `DeleteObjects` call with limited internal parallelism
-/// (45-259 keys in one call routinely take 600-900 ms), whereas splitting into smaller
-/// concurrent batches fans out across multiple S3 front-end nodes for $0.00 extra cost.
-fn delete_batch_size(total_keys: usize) -> usize {
-    if total_keys <= 16 {
-        total_keys.max(1)
-    } else if total_keys <= DELETE_OBJECTS_MAX_KEYS * 2 {
-        total_keys
-            .div_ceil(DELETE_OBJECTS_CONCURRENCY)
-            .clamp(16, 128)
-    } else {
-        250
-    }
-}
-
 async fn delete_keys_optional_stats(
     state: &AppState,
     bucket: &str,
@@ -1017,11 +1004,16 @@ async fn delete_keys_optional_stats(
         .iter()
         .partition(|key| contains_xml_1_0_illegal_control_char(key));
 
+    let (single_keys, batched_keys) = if keys.len() <= SINGLE_DELETE_MAX_KEYS {
+        (keys.iter().collect(), Vec::new())
+    } else {
+        (control_keys, xml_safe_keys)
+    };
+
     let mut deleted = 0_u64;
-    if !xml_safe_keys.is_empty() {
-        let batch_size = delete_batch_size(xml_safe_keys.len());
-        let owned_batches: Vec<Vec<String>> = xml_safe_keys
-            .chunks(batch_size)
+    if !batched_keys.is_empty() {
+        let owned_batches: Vec<Vec<String>> = batched_keys
+            .chunks(DELETE_OBJECTS_BATCH_KEYS)
             .map(|chunk| chunk.iter().map(|key| (*key).clone()).collect())
             .collect();
         let mut chunks = futures_util::stream::iter(owned_batches)
@@ -1047,8 +1039,8 @@ async fn delete_keys_optional_stats(
         }
     }
 
-    if !control_keys.is_empty() {
-        let mut single_deletes = futures_util::stream::iter(control_keys)
+    if !single_keys.is_empty() {
+        let mut single_deletes = futures_util::stream::iter(single_keys)
             .map(|key| {
                 delete_single_key(
                     state,
@@ -1060,7 +1052,7 @@ async fn delete_keys_optional_stats(
                     work_deadline,
                 )
             })
-            .buffer_unordered(DELETE_OBJECTS_CONCURRENCY);
+            .buffer_unordered(SINGLE_DELETE_CONCURRENCY);
         while let Some(result) = single_deletes.next().await {
             let (single_deleted, bucket_missing) = result?;
             deleted = deleted.saturating_add(single_deleted);
@@ -1724,7 +1716,7 @@ mod tests {
             if overflow {
                 events.push(encoded_list_page_event(&keys, false));
             }
-            events.push(delete_success_event());
+            events.extend((0..7).map(|_| delete_success_event()));
             let replay = StaticReplayClient::new(events);
             let state = replay_app_state(replay.clone());
             let mut request = DeploymentRequest::for_test();
@@ -1790,23 +1782,28 @@ mod tests {
                     .count(),
                 if overflow { 2 } else { 1 }
             );
-            let delete = request_body(requests.last().unwrap());
-            for expected in [
-                "site+%/a/b.txt",
-                "site+%/cr&#xD;.txt",
-                "site+%/plus+.txt",
-                "site+%/plus .txt",
-                "site+%/lf&#xA;.txt",
-                "site+%/日本語.txt",
-                "site+%/xml&amp;&lt;&gt;&quot;&apos;.txt",
-            ] {
-                assert!(
-                    delete.contains(&format!("<Key>{expected}</Key>")),
-                    "{delete}"
-                );
-            }
-            assert!(!delete.contains("a%2Fb.txt"));
-            assert!(!delete.contains("skip"));
+            let mut deleted_paths = requests
+                .iter()
+                .filter(|request| request.method() == "DELETE")
+                .map(|request| {
+                    let uri = request.uri();
+                    let (_, path) = uri.split_once("/destination/").unwrap();
+                    path.to_string()
+                })
+                .collect::<Vec<_>>();
+            deleted_paths.sort_unstable();
+            assert_eq!(
+                deleted_paths,
+                [
+                    "site%2B%25/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt",
+                    "site%2B%25/a/b.txt",
+                    "site%2B%25/cr%0D.txt",
+                    "site%2B%25/lf%0A.txt",
+                    "site%2B%25/plus%20.txt",
+                    "site%2B%25/plus%2B.txt",
+                    "site%2B%25/xml%26%3C%3E%22%27.txt",
+                ]
+            );
         }
     }
 
@@ -2155,7 +2152,7 @@ mod tests {
                 .actual_requests()
                 .map(|request| request.method().to_string())
                 .collect::<Vec<_>>(),
-            ["GET", "GET", "POST"]
+            ["GET", "GET", "DELETE"]
         );
     }
 
@@ -2185,8 +2182,45 @@ mod tests {
                 .actual_requests()
                 .map(|request| request.method().to_string())
                 .collect::<Vec<_>>(),
-            ["POST"]
+            ["DELETE"]
         );
+    }
+
+    #[tokio::test]
+    async fn large_cleanups_batch_xml_safe_keys_and_delete_control_keys_alone() {
+        let mut keys = (0..super::SINGLE_DELETE_MAX_KEYS)
+            .map(|index| format!("site/k{index:04}&<>\"'\r\n.txt"))
+            .collect::<Vec<_>>();
+        keys.push("site/control\u{1}.txt".to_string());
+        let batches = super::SINGLE_DELETE_MAX_KEYS / super::DELETE_OBJECTS_BATCH_KEYS;
+        let replay =
+            StaticReplayClient::new((0..=batches).map(|_| delete_success_event()).collect());
+        let state = replay_app_state(replay.clone());
+
+        let deleted = super::delete_keys_optional_stats(
+            &state,
+            "destination",
+            &keys,
+            None,
+            &retry_options(1, 0),
+            &RetryCoordinator::new(),
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .expect("a large cleanup should delete every key");
+
+        assert_eq!(deleted, keys.len() as u64);
+        let requests = replay.actual_requests().collect::<Vec<_>>();
+        let (single, batched): (Vec<_>, Vec<_>) = requests
+            .iter()
+            .partition(|request| request.method() == "DELETE");
+        assert_eq!(batched.len(), batches);
+        assert!(
+            request_body(batched[0])
+                .contains("<Key>site/k0000&amp;&lt;&gt;&quot;&apos;&#xD;&#xA;.txt</Key>")
+        );
+        assert_eq!(single.len(), 1);
+        assert!(single[0].uri().ends_with("/site/control%01.txt"));
     }
 
     #[tokio::test]
@@ -2250,7 +2284,7 @@ mod tests {
                 .actual_requests()
                 .map(|request| request.method().to_string())
                 .collect::<Vec<_>>(),
-            ["POST", "POST"]
+            ["DELETE", "DELETE"]
         );
     }
 
@@ -2456,7 +2490,7 @@ mod tests {
                 .actual_requests()
                 .map(|request| request.method().to_string())
                 .collect::<Vec<_>>(),
-            ["GET", "GET", "POST", "POST"]
+            ["GET", "GET", "DELETE", "DELETE"]
         );
     }
 
@@ -3038,7 +3072,7 @@ mod tests {
     #[test]
     fn listing_segments_partition_at_manifest_boundaries() {
         let mut manifest = DeploymentManifest::new();
-        for index in 0..1_600 {
+        for index in 0..500 {
             let relative_key = format!("k{index:04}");
             manifest.insert(
                 relative_key.clone(),
@@ -3055,11 +3089,11 @@ mod tests {
         assert_eq!(
             super::listing_segments(Some("site/"), &manifest),
             vec![
-                (None, Some("site/k0800".to_string())),
-                (Some("site/k0800".to_string()), None),
+                (None, Some("site/k0250".to_string())),
+                (Some("site/k0250".to_string()), None),
             ]
         );
-        manifest.retain(|key, _| key.as_str() < "k0799");
+        manifest.retain(|key, _| key.as_str() < "k0499");
         assert_eq!(
             super::listing_segments(Some("site/"), &manifest),
             vec![(None, None)]
