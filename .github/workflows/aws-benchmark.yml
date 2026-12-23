@@ -310,12 +310,14 @@ jobs:
           mkdir -p "$evidence_root/scratch"
 
       - name: Merge and validate repetition evidence
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/merge-shards.js \
             --config benchmarks/configs/canonical.json \
             --input-directory "$RUNNER_TEMP/benchmark-shards" \
             --output-file "$RESULTS_FILE" \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT"
 
       - name: Stage complete benchmark evidence
@@ -345,44 +347,52 @@ jobs:
           cp "$EVIDENCE_ROOT/runs.jsonl" "$report_root/runs.jsonl"
 
       - name: Render Actions summary
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/ci-summary.js \
             --config benchmarks/configs/canonical.json \
             --input-file "$RESULTS_FILE" \
             --output-file "$REPORT_ROOT/summary.md" \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT" \
             --preview false
           cat "$REPORT_ROOT/summary.md" >>"$GITHUB_STEP_SUMMARY"
 
       - name: Render comparison report
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/comparison-report.js \
             --config benchmarks/configs/canonical.json \
             --input-file "$RESULTS_FILE" \
             --output-file "$REPORT_ROOT/report.md" \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT" \
             --preview false
 
       - name: Render provider telemetry
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/telemetry-table.js \
             --config benchmarks/configs/canonical.json \
             --input-file "$RESULTS_FILE" \
             --output-file "$REPORT_ROOT/telemetry.md" \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT" \
             --preview false
 
       - name: Render profile snapshots
         if: ${{ inputs.implementations == 'shin,aws' }}
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/readme-snapshot.js \
             --config benchmarks/configs/canonical.json \
             --input-file "$RESULTS_FILE" \
             --output-directory "$REPORT_ROOT/snapshots" \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT" \
             --preview false
 
@@ -481,33 +491,41 @@ jobs:
         run: pnpm build
 
       - name: Merge validated structured evidence
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/publish-results.js \
             --config benchmarks/configs/canonical.json \
             --input-file "$RESULTS_FILE" \
             --output-file benchmarks/results.jsonl \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT"
 
       - name: Render committed comparison report
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/comparison-report.js \
             --config benchmarks/configs/canonical.json \
             --input-file "$RESULTS_FILE" \
             --output-file benchmarks/ci-report.md \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT"
 
       - name: Render committed provider telemetry
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/telemetry-table.js \
             --config benchmarks/configs/canonical.json \
             --input-file "$RESULTS_FILE" \
             --output-file benchmarks/ci-telemetry.md \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT"
 
       - name: Render committed profile snapshots
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/readme-snapshot.js \
             --config benchmarks/configs/canonical.json \
@@ -516,7 +534,7 @@ jobs:
             --filename-prefix ci- \
             --manifest-file benchmarks/snapshots/manifest.json \
             --manifest-mode replace \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT"
           node dist/benchmarks/src/render/readme-snapshot.js \
             --config benchmarks/configs/canonical.json \
@@ -526,15 +544,17 @@ jobs:
             --transfer-max-concurrency 64 \
             --manifest-file benchmarks/snapshots/manifest.json \
             --manifest-mode merge \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT"
 
       - name: Update generated benchmark documentation
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/update-ci-docs.js \
             --config benchmarks/configs/canonical.json \
             --input-file "$RESULTS_FILE" \
-            --run-id "${{ inputs.run_id }}" \
+            --run-id "$RUN_ID" \
             --scratch-root "$SCRATCH_ROOT" \
             --docs-file docs/benchmark.md \
             --benchmark-readme benchmarks/README.md

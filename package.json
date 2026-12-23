@@ -69,7 +69,7 @@
     "rust:deny": "cargo deny --manifest-path rust/Cargo.toml check",
     "test": "vitest run && node --test scripts/*.test.mjs",
     "test:ci": "vitest run --maxWorkers=2 && node --test scripts/*.test.mjs",
-    "workflow:lint": "actionlint",
+    "workflow:lint": "arbitre",
     "toml:check": "taplo fmt --check mise.toml rust/Cargo.toml rust/deny.toml",
     "npm:audit": "pnpm audit --audit-level high",
     "verify:benchmark-config": "pnpm build && node scripts/generate-benchmark-config-schema.mjs --check",
