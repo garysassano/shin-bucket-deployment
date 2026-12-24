@@ -2,9 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 export type ListingKeyZipFixture =
-  | "filters"
-  | "stale-object-cleanup-initial"
-  | "stale-object-cleanup-updated";
+  "filters" | "stale-object-cleanup-initial" | "stale-object-cleanup-updated";
 
 /** Prebuilt ZIPs preserve CR/LF names that the CDK CLI directory glob omits. */
 export function decodeListingKeyZipFixture(name: ListingKeyZipFixture): string {

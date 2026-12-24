@@ -77,12 +77,12 @@ describe("effective provider subnet selection", () => {
 
   test("evaluates prototype filter behavior rather than enumerable instance properties", () => {
     class FirstSubnet extends SubnetFilter {
-      public selectSubnets(subnets: ISubnet[]): ISubnet[] {
+      public override selectSubnets(subnets: ISubnet[]): ISubnet[] {
         return subnets.slice(0, 1);
       }
     }
     class LastSubnet extends SubnetFilter {
-      public selectSubnets(subnets: ISubnet[]): ISubnet[] {
+      public override selectSubnets(subnets: ISubnet[]): ISubnet[] {
         return subnets.slice(-1);
       }
     }
