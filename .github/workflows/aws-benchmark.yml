@@ -89,7 +89,7 @@ jobs:
           cache: pnpm
 
       - name: Setup provider toolchain
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         with:
           cache: true
           install_args: rust zig cargo-binstall cargo:cargo-lambda
@@ -174,7 +174,7 @@ jobs:
           cache: pnpm
 
       - name: Setup benchmark toolchain
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         with:
           cache: true
           install_args: rust zig cargo-binstall cargo:cargo-lambda

@@ -57,7 +57,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Rust toolchain
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         with:
           cache: true
           install_args: rust
@@ -177,7 +177,7 @@ jobs:
           cache: pnpm
 
       - name: Setup Rust supply-chain tools
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         with:
           cache: true
           install_args: rust cargo-binstall aqua:rustsec/rustsec/cargo-audit cargo:cargo-deny
@@ -238,7 +238,7 @@ jobs:
           node-version: "24"
 
       - name: Setup workflow tools
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         with:
           cache: true
           install_args: arbitre ripgrep taplo github:github/gh-actions-lock
@@ -288,7 +288,7 @@ jobs:
           node-version: "24"
 
       - name: Setup Rust toolchain and tools
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         with:
           cache: true
           install_args: rust zig cargo-binstall cargo:cargo-lambda

@@ -75,7 +75,7 @@ jobs:
       # archive, and the F-7 freshness gate re-derives the toolchain digests at
       # deploy time and refuses a stale archive.
       - name: Setup provider toolchain
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         with:
           cache: true
           install_args: rust zig cargo-binstall cargo:cargo-lambda
