@@ -14,7 +14,8 @@ all-features = false
 # Fail on any RustSec advisory affecting the dependency graph.
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
-unmaintained = "workspace"
+unmaintained = "all"
+unsound = "all"
 # Add documented suppressions only when a fix is genuinely unavailable.
 ignore = []
 
