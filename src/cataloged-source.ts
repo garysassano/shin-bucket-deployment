@@ -15,6 +15,7 @@ import {
 import { DISABLE_ASSET_STAGING_CONTEXT } from "aws-cdk-lib/cx-api";
 import type { Construct } from "constructs";
 import { ValidationError } from "./errors";
+import { normalizeSingletonValue } from "./stable-json";
 import { ZipArchiveWriter, shouldAttemptDeflate, updateCrc32 } from "./zip-writer";
 
 const CATALOG_PATH = ".shin/catalog.v1.json";
@@ -673,7 +674,8 @@ function createCatalogedAssetIdentity(options: CatalogedOptions | undefined, sal
         catalogVersion: CATALOG_VERSION,
         exclude: options?.exclude ?? [],
         ignoreMode: options?.ignoreMode ?? IgnoreMode.GLOB,
-        assetHashSalt: salt ? String(salt) : null,
+        // CDK context can hold objects, which String() would reduce to "[object Object]".
+        assetHashSalt: salt ? normalizeSingletonValue(salt) : null,
       }),
       "utf8",
     ),

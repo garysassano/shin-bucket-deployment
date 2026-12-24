@@ -296,6 +296,16 @@ describe("cataloged directory assets", () => {
     ).toBe(unsalted);
   });
 
+  test("distinguishes object asset hash salts by content, not key order", () => {
+    const source = writeFixture({ "file.txt": "hello" });
+    const hashWithSalt = (salt: unknown) =>
+      synthesizeCatalog(source, undefined, {}, { "@aws-cdk/core:assetHashSalt": salt }).assetHash;
+
+    const initial = hashWithSalt({ app: "one", stage: "dev" });
+    expect(hashWithSalt({ app: "two", stage: "dev" })).not.toBe(initial);
+    expect(hashWithSalt({ stage: "dev", app: "one" })).toBe(initial);
+  });
+
   test("keeps chmod-only changes out of the cataloged asset identity", () => {
     if (process.platform === "win32") {
       return;

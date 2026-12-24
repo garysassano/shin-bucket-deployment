@@ -4,6 +4,12 @@ This file holds authored release notes for `ShinBucketDeployment` changes that b
 
 ## Unreleased
 
+### Object asset hash salts are hashed by content
+
+Cataloged sources reduced an object in the `@aws-cdk/core:assetHashSalt` context to `[object Object]`, so different object salts gave the same asset hash. The salt's content is now hashed instead.
+
+Affected: apps whose salt is an object, array, number or `true`. Their cataloged asset hashes change once, and CDK uploads each source archive again. String salts keep their current hashes.
+
 ## 0.17.0
 
 ### Provider build toolchain updated
