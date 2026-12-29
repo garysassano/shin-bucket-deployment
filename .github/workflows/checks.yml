@@ -22,7 +22,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: pnpm
 
       - name: Install dependencies
@@ -105,7 +105,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: pnpm
 
       - name: Install dependencies
@@ -173,7 +173,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: pnpm
 
       - name: Setup Rust supply-chain tools
@@ -235,7 +235,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: Setup workflow tools
         uses: jdx/mise-action@v5
@@ -285,7 +285,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: Setup Rust toolchain and tools
         uses: jdx/mise-action@v5
@@ -320,7 +320,7 @@ jobs:
           retention-days: 1
 
   package:
-    name: Package contract (Node 24)
+    name: Package contract (Node 26)
     needs: bootstrap
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -336,7 +336,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: pnpm
 
       - name: Install dependencies
@@ -462,7 +462,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: pnpm
 
       - name: Install dependencies
@@ -504,7 +504,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: pnpm
 
       - name: Install dependencies

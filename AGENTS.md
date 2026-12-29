@@ -44,7 +44,7 @@ Any wire-contract change must change every provider handler identity so old and 
 
 This repo is a CDK construct library, not a bundled application. Keep local development defaults separate from the published npm package contract:
 
-- `mise.toml` is the source of truth for contributor tools; internal development and CI run on Node.js 24 or newer. Do not add `devEngines` for the Node version — it would duplicate that rule.
+- `mise.toml` is the source of truth for contributor tools; internal development and CI run on Node.js 26 or newer. Do not add `devEngines` for the Node version — it would duplicate that rule.
 - `package.json` `engines.node` is the consumer contract for the published package. Allow Node.js 22 or newer unless the emitted package code starts requiring a newer runtime.
 - Build the published package for Node.js 22 with an ES2022 target and CommonJS-compatible output: `module: "Node20"`, no package-level `"type": "module"`, matching current upstream AWS CDK construct-library practice.
 - Avoid deprecated `moduleResolution: "node"`/`"node10"`. Omit `moduleResolution` unless a concrete compiler error requires an explicit modern resolver.
