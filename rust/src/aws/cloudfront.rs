@@ -3,13 +3,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use http::{HeaderMap, Method, Request};
-use quick_xml::Reader;
-use quick_xml::events::Event;
 
 use super::credentials::AwsConfig;
 use super::error::AwsError;
 use super::http::{HttpBody, HttpClient, build_uri};
-use super::s3::{parse_xml_error_fields, push_xml_escaped};
+use super::s3::{parse_single_xml_element, parse_xml_error_fields, push_xml_escaped};
 use super::sigv4::{EMPTY_SHA256_HEX, SigV4Signer, sha256_hex, uri_encode};
 
 #[derive(Clone)]
@@ -84,7 +82,7 @@ impl CloudFrontClient {
         if !(200..300).contains(&status) {
             return Err(parse_cloudfront_error(status, &body));
         }
-        parse_invalidation_field(&body, "Id").ok_or_else(|| AwsError::ResponseError {
+        parse_single_xml_element(&body, "Id").ok_or_else(|| AwsError::ResponseError {
             status,
             message: "CreateInvalidation response did not include an invalidation id".to_string(),
         })
@@ -118,7 +116,7 @@ impl CloudFrontClient {
         if !(200..300).contains(&status) {
             return Err(parse_cloudfront_error(status, &body));
         }
-        parse_invalidation_field(&body, "Status").ok_or_else(|| AwsError::ResponseError {
+        parse_single_xml_element(&body, "Status").ok_or_else(|| AwsError::ResponseError {
             status,
             message: "GetInvalidation response did not include a status".to_string(),
         })
@@ -167,27 +165,4 @@ fn parse_cloudfront_error(status: u16, body: &[u8]) -> AwsError {
         code: None,
         message: (!body.is_empty()).then(|| String::from_utf8_lossy(body).into_owned()),
     }
-}
-
-fn parse_invalidation_field(body: &[u8], tag: &str) -> Option<String> {
-    let mut reader = Reader::from_reader(body);
-    let mut buf = Vec::new();
-    let mut in_tag = false;
-    let mut value = String::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == tag => in_tag = true,
-            Ok(Event::End(e)) if e.local_name().as_ref() == tag => return Some(value),
-            Ok(Event::Text(e)) if in_tag => {
-                let unescaped = quick_xml::escape::unescape(&e)
-                    .unwrap_or(std::borrow::Cow::Borrowed(e.as_ref()));
-                value.push_str(&unescaped);
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(_) => return None,
-        }
-        buf.clear();
-    }
-    None
 }

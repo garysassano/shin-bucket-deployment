@@ -850,7 +850,8 @@ fn try_parse_embedded_s3_error(status: u16, body: &[u8]) -> Option<AwsError> {
     if !is_error_root {
         return None;
     }
-    let (code, message) = parse_xml_error_fields(body)?;
+    // A malformed error body still means the HTTP 200 response failed.
+    let (code, message) = parse_xml_error_fields(body).unwrap_or_default();
     Some(AwsError::ServiceError {
         status,
         code,
@@ -864,32 +865,25 @@ pub(crate) fn parse_xml_error_fields(body: &[u8]) -> Option<(Option<String>, Opt
     }
     let mut reader = Reader::from_reader(body);
     let mut buf = Vec::new();
-    let mut current: Option<&'static str> = None;
-    let mut code: Option<String> = None;
-    let mut message: Option<String> = None;
+    let mut current: Option<&mut String> = None;
+    let mut code = None;
+    let mut message = None;
     let mut saw_error = false;
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 "Error" => saw_error = true,
-                "Code" if saw_error => current = Some("code"),
-                "Message" if saw_error => current = Some("message"),
+                "Code" if saw_error => current = Some(code.get_or_insert_with(String::new)),
+                "Message" if saw_error => current = Some(message.get_or_insert_with(String::new)),
                 _ => {}
             },
             Ok(Event::End(_)) => current = None,
-            Ok(Event::Text(e)) => {
-                if let Some(field) = current {
-                    let unescaped = quick_xml::escape::unescape(&e)
-                        .unwrap_or(std::borrow::Cow::Borrowed(e.as_ref()));
-                    match field {
-                        "code" => code.get_or_insert_with(String::new).push_str(&unescaped),
-                        "message" => message.get_or_insert_with(String::new).push_str(&unescaped),
-                        _ => {}
-                    }
+            Ok(Event::Eof) => break,
+            Ok(event) => {
+                if let Some(target) = current.as_deref_mut() {
+                    append_xml_field(target, event)?;
                 }
             }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
             Err(_) => return None,
         }
         buf.clear();
@@ -897,7 +891,18 @@ pub(crate) fn parse_xml_error_fields(body: &[u8]) -> Option<(Option<String>, Opt
     saw_error.then_some((code, message))
 }
 
-fn parse_single_xml_element(body: &[u8], tag: &str) -> Option<String> {
+// quick-xml separates references from text. Decode each reference exactly once.
+fn append_xml_field(target: &mut String, event: Event<'_>) -> Option<()> {
+    match event {
+        Event::Text(text) => target.push_str(&text),
+        Event::CData(data) => target.push_str(&data),
+        Event::GeneralRef(entity) => append_xml_entity(target, &entity, 200).ok()?,
+        _ => {}
+    }
+    Some(())
+}
+
+pub(super) fn parse_single_xml_element(body: &[u8], tag: &str) -> Option<String> {
     let mut reader = Reader::from_reader(body);
     let mut buf = Vec::new();
     let mut in_tag = false;
@@ -908,12 +913,8 @@ fn parse_single_xml_element(body: &[u8], tag: &str) -> Option<String> {
             Ok(Event::End(e)) if e.local_name().as_ref() == tag => {
                 return Some(value);
             }
-            Ok(Event::Text(e)) if in_tag => {
-                let unescaped = quick_xml::escape::unescape(&e)
-                    .unwrap_or(std::borrow::Cow::Borrowed(e.as_ref()));
-                value.push_str(&unescaped);
-            }
             Ok(Event::Eof) => break,
+            Ok(event) if in_tag => append_xml_field(&mut value, event)?,
             Ok(_) => {}
             Err(_) => return None,
         }
@@ -1208,4 +1209,34 @@ pub(crate) fn md5_hex_to_base64(hex: &str) -> Option<String> {
 
 pub(crate) fn crc32_to_base64(crc32: u32) -> String {
     BASE64_STANDARD.encode(crc32.to_be_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_single_xml_element, parse_xml_error_fields, try_parse_embedded_s3_error};
+
+    #[test]
+    fn xml_fields_decode_references_once_and_preserve_cdata() {
+        let xml = br#"<Error><Code>Bad&amp;Code</Code><Message>a &lt; b &amp; &quot;c&quot; &#x21;<![CDATA[ &lt; ]]>&amp;lt;</Message></Error>"#;
+        let (code, message) = parse_xml_error_fields(xml).unwrap();
+        assert_eq!(code.as_deref(), Some("Bad&Code"));
+        assert_eq!(message.as_deref(), Some("a < b & \"c\" ! &lt; &lt;"));
+        let xml = br#"<ETag>&quot;abc-4&quot;</ETag>"#;
+        assert_eq!(
+            parse_single_xml_element(xml, "ETag").as_deref(),
+            Some("\"abc-4\"")
+        );
+        let xml = br#"<Invalidation><Id>INV&amp;1&#50;</Id></Invalidation>"#;
+        assert_eq!(
+            parse_single_xml_element(xml, "Id").as_deref(),
+            Some("INV&12")
+        );
+    }
+
+    #[test]
+    fn malformed_references_never_turn_an_embedded_error_into_success() {
+        let xml = b"<Error><Code>Bad&unknown;</Code></Error>";
+        assert!(try_parse_embedded_s3_error(200, xml).is_some());
+        assert_eq!(parse_single_xml_element(xml, "Code"), None);
+    }
 }
