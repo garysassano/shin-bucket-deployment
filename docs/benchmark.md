@@ -10,6 +10,8 @@ Provider-summary schema-5 result rows, their generated reports, and their chart 
 
 The repository enables `@aws-cdk/aws-s3-deployment:modernResource`. With the pinned CDK, the upstream provider now runs on Node.js 24 and arm64 without the AWS CLI layer. The published comparisons below and the README charts measured the earlier Python handler. A comparison against the new handler needs a fresh paired run.
 
+Performance acceptance for the updated provider toolchain remains pending comparable Shin and upstream AWS measurements. Local synthesis verifies the comparison configuration only.
+
 ## 0.17.0 provider performance decision
 
 Accept the upload digest change ([#262](https://github.com/garysassano/shin-bucket-deployment/pull/262)) and the cleanup and listing change ([#263](https://github.com/garysassano/shin-bucket-deployment/pull/263)). Canonical run `448771d6` at `4fbdc6c` is compared with run `e71acce4` at `f624ab2` (`0.16.0`), with five repetitions each and no throttled, retried or failed `PutObject` attempts. The new run also includes the Rust 1.100.1 toolchain. The runs were made on different days, so differences of a few milliseconds are not attributable to the provider.

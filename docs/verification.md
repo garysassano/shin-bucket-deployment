@@ -4,6 +4,10 @@ This page records the latest combined AWS correctness baseline and subsequent ta
 
 ## Current Snapshot
 
+The unreleased changes have local coverage only. Synth tests exercise CDK property injection, authenticated local bundle output, skipped bundling and managed log group cleanup in the scenario apps. Rust tests use mock responses to cover S3 endpoint and callback suffixes, XML references, invalidation retries and the count of cataloged multipart skips. These tests do not establish service availability in additional partitions.
+
+The following AWS evidence applies to earlier versions.
+
 The `shin-bucket-deployment@0.17.0` release candidate at `4fbdc6c` changes only the provider. S3 now makes the digest check for cataloged single uploads, multipart parts are bound to CRC32, cleanups of up to 1,000 keys use one `DeleteObject` request per key, destination listing uses smaller ranges, and the provider builds with Rust 1.100.1. These changes touch the upload, listing and deletion paths of every scenario group, so the full AWS suite was rerun; see [Latest Combined AWS Baseline](#latest-combined-aws-baseline). Local gates passed 501 Vitest, 68 script and 363 Rust tests plus the package, supply-chain, workflow, wire, synthesis and benchmark-ledger gates. The TypeScript sources, wire contract and scenarios are unchanged from `0.16.0`.
 
 Two targeted AWS checks covered boundaries the suite does not. `PutObject` with a wrong `Content-MD5` returned `BadDigest` and stored no object. On x86_64 at 1024 and 2048 MiB, a sequence of cold, changed, pruned and unchanged deployments left destination objects that matched the source files in number and content for the `large-few`, `mixed` and `tiny-many` profiles.
