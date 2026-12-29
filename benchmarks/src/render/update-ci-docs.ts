@@ -1,39 +1,12 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import { parseCliOptions } from "../cli";
-import { type BenchmarkRunSample, implementationLabel, readBenchmarkEvidence } from "../model";
-import { selectValidatedBenchmarkRun } from "../validation";
+import { type BenchmarkRunSample, implementationLabel } from "../model";
 import { renderComparisonTable } from "./ci-summary";
 
 const START = "<!-- benchmark-ci:start -->";
 const END = "<!-- benchmark-ci:end -->";
-const CLI_OPTIONS = [
-  "benchmark-readme",
-  "config",
-  "docs-file",
-  "input-file",
-  "run-id",
-  "scratch-root",
-] as const;
-
-function main(): void {
-  const values = parseCliOptions(process.argv.slice(2), CLI_OPTIONS, usage);
-  const inputFile = required(values, "input-file");
-  const runId = required(values, "run-id");
-  const scratchRoot = required(values, "scratch-root");
-  const evidence = readBenchmarkEvidence(inputFile);
-  const records = selectValidatedBenchmarkRun({
-    runs: evidence.runs,
-    samples: evidence.samples,
-    runId,
-    configFile: values.get("config"),
-    inputFile,
-    scratchRoot,
-  });
-  const docsFile = required(values, "docs-file");
-  const benchmarkReadme = required(values, "benchmark-readme");
-  replaceGeneratedBlock(docsFile, renderDocsBlock(records, runId));
-  replaceGeneratedBlock(benchmarkReadme, renderReadmeBlock(records, runId));
-  console.log(`updated CI benchmark documentation in ${docsFile} and ${benchmarkReadme}`);
+export function updateBenchmarkDocs(records: BenchmarkRunSample[], runId: string): void {
+  replaceGeneratedBlock("docs/benchmark.md", renderDocsBlock(records, runId));
+  replaceGeneratedBlock("benchmarks/README.md", renderReadmeBlock(records, runId));
 }
 
 function lambdaConfigurations(records: BenchmarkRunSample[]): string {
@@ -87,7 +60,7 @@ function renderDocsBlock(records: BenchmarkRunSample[], runId: string): string {
     "",
     renderComparisonTable(records),
     "",
-    "The [complete generated report](../benchmarks/ci-report.md) includes quartiles, end-to-end timings, and per-phase deltas. [Provider telemetry](../benchmarks/ci-telemetry.md) contains the sanitized Shin diagnostic tables.",
+    "The [benchmark runbook](../benchmarks/README.md#reports) explains how to reproduce the full comparison and provider telemetry from these measurements.",
     "",
     ...shinGroups(records).flatMap(({ profile, memoryMb, parallel }) => [
       `![Latest ${profile} CI benchmark](../benchmarks/snapshots/ci-${profile}-${memoryMb}mib-${parallel}.svg)`,
@@ -105,8 +78,7 @@ function renderReadmeBlock(records: BenchmarkRunSample[], runId: string): string
     "",
     `GitHub Actions last published a complete five-repetition canonical run dated ${first?.snapshotDate ?? "unknown"} (run \`${runId}\`).`,
     "",
-    "- [Comparison report](ci-report.md)",
-    "- [Shin provider telemetry](ci-telemetry.md)",
+    "- [Comparison and telemetry reports](#reports)",
     "- [Sanitized structured results](results.jsonl)",
     "- [Run provenance records](runs.jsonl)",
     "",
@@ -142,19 +114,4 @@ function replaceGeneratedBlock(path: string, block: string): void {
 
 function unique(values: Array<string | null | undefined>): string[] {
   return [...new Set(values.filter((value): value is string => typeof value === "string"))];
-}
-
-function required(values: ReadonlyMap<string, string>, name: string): string {
-  return values.get(name) ?? usage();
-}
-
-function usage(): never {
-  console.error(
-    "Usage: node dist/benchmarks/src/render/update-ci-docs.js --input-file <results.jsonl> --run-id <uuid> --scratch-root <path> --docs-file <docs/benchmark.md> --benchmark-readme <benchmarks/README.md> [--config <path>]",
-  );
-  process.exit(1);
-}
-
-if (require.main === module) {
-  main();
 }

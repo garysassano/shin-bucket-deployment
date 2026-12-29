@@ -20,7 +20,7 @@ Run IDs are opaque UUIDs. Each repetition scratch directory contains a manifest 
 
 `configs/marker-replacement-2048-32.json` is the comparable marker-path matrix. Its `marker-heavy` profile deploys one 16 MiB marker-bearing object plus four small ordinary files through Shin and upstream across create, unchanged, and changed phases. The fixture pads against fixed resolved parameter defaults so synthesized token placeholder lengths cannot change the deployed payload.
 
-`configs/multipart-large-2048-64.json` exercises the provider's `>= 32 MiB` parallel 8 MiB multipart upload path without altering the canonical matrix (`large-few` caps at 12 MiB per file). Its `multipart-large` profile deploys two incompressible binaries between 34 MiB and 40 MiB plus four small web root files across `cold-create`, `unchanged-update`, and `changed-update`, covering multipart creation, cataloged multipart skips, and conditional multipart overwrites. Run it through `aws-benchmark.yml` with `config: benchmarks/configs/multipart-large-2048-64.json` and `publish_results: false`.
+`configs/multipart-large-2048-64.json` exercises the provider's `>= 32 MiB` parallel 8 MiB multipart upload path without altering the canonical matrix (`large-few` caps at 12 MiB per file). Its `multipart-large` profile deploys two incompressible binaries between 34 MiB and 40 MiB plus four small web root files across `cold-create`, `unchanged-update`, and `changed-update`, covering multipart creation, cataloged multipart skips, and conditional multipart overwrites. Run it through `aws-benchmark.yml` with `config: benchmarks/configs/multipart-large-2048-64.json`.
 
 `configs/uncataloged-2048-64.json` and `configs/copy-archives-2048-64.json` close the two source-shape evidence gaps that no other committed config covers. The `uncataloged` profile generates exactly the `mixed` file shape but binds each directory through `Source.asset(root, { embeddedCatalog: false })`, so the comparison pass runs without trusted catalog skips and the read+hash cost on same-size entries becomes measurable against the canonical `mixed` rows. The `copy-archives` profile deploys four directory sources with `extract:false`, so each source archive becomes one copied destination object; it is the only coverage of the CopyObject path and its destination `HeadObject` identity probe. Its `changed-update` phase renames every destination key, because a changed asset produces a new archive object key, so that phase also exercises copy plus stale deletion. It configures no `pruned-update` phase: with `extract:false` a pruned tree only changes archive contents and never removes a destination object on its own.
 
@@ -38,17 +38,33 @@ Before dispatching an AWS benchmark, inspect the complete matrix and obtain main
 
 Each `benchmark:run-assets` invocation executes exactly one repetition shard. The aggregation step downloads the five uniquely named artifacts without overlaying them, verifies identical source/config/provenance identities and ledger digests, requires repetitions 1–5 exactly once with cleanup complete, and then writes the deterministic publishable ledger. Asking a runner invocation to execute several repetitions or asking the aggregator to publish fewer than five is rejected.
 
-README benchmark snapshots use sanitized records from `benchmarks/results.jsonl`. Snapshot filenames follow `<profile>-<memory>mib-<max-concurrency>.svg`, for example `tiny-many-1024mib-32.svg`.
+## Reports
 
-Only README-linked snapshot SVGs are committed under `benchmarks/snapshots`. The current README-linked set is `mixed`, `tiny-many`, and `large-few` at 2048 MiB / max concurrency 64 from the latest completed canonical run. Temporary alternate layouts can be regenerated locally with `benchmarks/src/render/readme-snapshot.ts`, but should not be kept as committed design history.
+The manual workflow returns one `benchmark-complete-*` artifact with the validated ledger, original manifest, summary, full comparison, telemetry and any applicable charts for 14 days. It has no repository write permission. Supply the measured commit, decision label and approved cap. The workflow generates the UUID and UTC date once unless you supply them.
+
+Use the numeric Actions run ID from the run URL or the directory containing the extracted manifest. Import the baseline and any targeted runs as evidence only. Add `--refresh` on the selected paired canonical run to update both documentation blocks, the six CI charts, the three root README charts and their manifest.
+
+```bash
+pnpm benchmark:import <before-run-id>
+pnpm benchmark:import <targeted-run-id> --config benchmarks/configs/multipart-large-2048-64.json
+pnpm benchmark:import <after-run-id> --refresh
+```
+
+Review the measured commit, configuration, cleanup and deltas. Record the decision in `docs/benchmark.md` and submit the changes together for review. Import never commits, pushes or runs AWS. Resuming an unfinished run still requires its original destination.
+
+To inspect the full reports after the artifact expires, use the UUID in the generated section below and the matching config. Preview reads the committed rows and cannot replace manifest verification for publication.
+
+```bash
+pnpm benchmark:comparison-report -- --run-id <uuid> --config benchmarks/configs/canonical.json --preview true --output-file /tmp/comparison.md
+pnpm benchmark:telemetry-table -- --run-id <uuid> --config benchmarks/configs/canonical.json --preview true --output-file /tmp/telemetry.md
+```
 
 <!-- benchmark-ci:start -->
 ## Latest Canonical CI Benchmark
 
 GitHub Actions last published a complete five-repetition canonical run dated 2026-12-29 (run `536213a4-268e-4414-ae0d-f7443155e357`).
 
-- [Comparison report](ci-report.md)
-- [Shin provider telemetry](ci-telemetry.md)
+- [Comparison and telemetry reports](#reports)
 - [Sanitized structured results](results.jsonl)
 - [Run provenance records](runs.jsonl)
 
@@ -80,6 +96,6 @@ GitHub Actions last published a complete five-repetition canonical run dated 202
 
 ## Shin Provider Telemetry
 
-Structured JSONL sources: [`results.jsonl`](results.jsonl) sample rows and [`runs.jsonl`](runs.jsonl) run provenance. The active ledger retains upstream AWS CDK history and completed paired runs; select a run explicitly when generating reports. The three older Shin run records and 136 samples remain archived because their provider summaries predate the required `DeleteObjects` retry and throttle fields; those values cannot be reconstructed without inventing evidence. Provider summaries follow the current diagnostics contract, including the invocation-global source release anomaly counter alongside deployment/callback, scheduler, source, deletion, replay, marker, `PutObject`, and `CopyObject` diagnostics. The exact fields and interpretation are documented in [`docs/architecture.md`](../docs/architecture.md#diagnostics).
+Structured JSONL sources: [`results.jsonl`](results.jsonl) sample rows and [`runs.jsonl`](runs.jsonl) run provenance. Select a run explicitly when generating reports. The [historical ledgers](../archive/README.md#benchmark-ledgers-through-november-2026) retain earlier comparisons. The three older Shin run records and 136 samples remain archived because their provider summaries predate the required `DeleteObjects` retry and throttle fields; those values cannot be reconstructed without inventing evidence. Provider summaries follow the current diagnostics contract, including the invocation-global source release anomaly counter alongside deployment/callback, scheduler, source, deletion, replay, marker, `PutObject`, and `CopyObject` diagnostics. The exact fields and interpretation are documented in [`docs/architecture.md`](../docs/architecture.md#diagnostics).
 
 For failed deploys, the runner waits until the phase's Lambda `REPORT` event is visible and then writes three independent CloudWatch captures under the external scratch sample directory: an unfiltered phase-scoped raw event export, `shin_put_object_attempt_failure` events, and `shin_deployment_summary` events when present. The immediate failure event is emitted before provider retry/backoff or transfer cleanup and does not depend on the final summary. Abruptly terminated invocations may have no summary; that absence must not discard an immediate attempt event. Raw CloudWatch exports, resource descriptions, log metadata, preservation manifests, and any identifiers remain outside git. A preserved stack/log group also permits later recapture when log ingestion is delayed.

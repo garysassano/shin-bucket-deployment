@@ -10,31 +10,42 @@ workflows:
         - 'actions/upload-artifact@v7'
         - 'aws-actions/configure-aws-credentials@v6'
         - 'jdx/mise-action@v5'
+        - 'jdx/mr-boxington-action@v1'
         - 'pnpm/action-setup@v6'
-        - 'swatinem/rust-cache@v2'
-    '.github/workflows/checks.yml':
+    '.github/workflows/ci.yml':
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
         - 'actions/setup-node@v7'
         - 'actions/upload-artifact@v7'
+        - 'github/gh-actions-lock@verify/v0.5.1'
         - 'jdx/mise-action@v5'
+        - 'jdx/mr-boxington-action@v1'
         - 'pnpm/action-setup@v6'
-        - 'swatinem/rust-cache@v2'
-    '.github/workflows/ci.yml': []
     '.github/workflows/deploy-smoke.yml':
         - 'actions/checkout@v7'
         - 'actions/setup-node@v7'
         - 'aws-actions/configure-aws-credentials@v6'
         - 'jdx/mise-action@v5'
+        - 'jdx/mr-boxington-action@v1'
         - 'pnpm/action-setup@v6'
-        - 'swatinem/rust-cache@v2'
     '.github/workflows/release.yml':
+        - 'actions/attest-build-provenance@v4'
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
         - 'actions/setup-node@v7'
-        - 'actions/upload-artifact@v7'
-        - 'pnpm/action-setup@v6'
 dependencies:
+    'actions/attest-build-provenance@v4':
+        ref: 'v4'
+        commit: 'sha1-4d101475d8b20a2381f78447822ac1eab6504dd8'
+        owner_id: 44036562
+        repo_id: 760702757
+        uses:
+            - 'actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d'
+    'actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d':
+        ref: 'v4.2.1'
+        commit: 'sha1-508db95dd578ae2727ebd6217d5ba78e4fbda05d'
+        owner_id: 44036562
+        repo_id: 760701061
     'actions/checkout@v7':
         ref: 'v7'
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -60,18 +71,23 @@ dependencies:
         commit: 'sha1-e1253824e5c10ff9df46874f81ed3ec929e19cfd'
         owner_id: 57468012
         repo_id: 220391287
+    'github/gh-actions-lock@verify/v0.5.1':
+        ref: 'verify/v0.5.1'
+        commit: 'sha1-5fa07d19c267d19e29f4341f10fdf7f516375038'
+        owner_id: 9919
+        repo_id: 1217640442
     'jdx/mise-action@v5':
         ref: 'v5'
         commit: 'sha1-c722c743dbd892aaee8cd40b27c07c71f159aa28'
         owner_id: 216188
         repo_id: 738284564
+    'jdx/mr-boxington-action@v1':
+        ref: 'v1'
+        commit: 'sha1-fa2438baea736deb5fc7c78eb80d1d1625f34bed'
+        owner_id: 216188
+        repo_id: 1345301886
     'pnpm/action-setup@v6':
         ref: 'v6'
         commit: 'sha1-0977fd99725f1db4007ccb2928dbb4e90d06cc86'
         owner_id: 21320719
         repo_id: 262289747
-    'swatinem/rust-cache@v2':
-        ref: 'v2'
-        commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'
-        owner_id: 580492
-        repo_id: 298565987

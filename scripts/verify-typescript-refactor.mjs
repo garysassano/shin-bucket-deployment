@@ -33,7 +33,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
 
 async function main() {
   const baselineRef = optionValue("--baseline-ref") ?? mergeBase();
-  const expectChangesPath = optionValue("--expect-changes");
   scratchRoot = mkdtempSync(join(tmpdir(), "shin-typescript-contract-"));
   baselineRoot = join(scratchRoot, "baseline");
 
@@ -49,15 +48,8 @@ async function main() {
     const verification = compareAssemblyTrees(".verification-assets/cdk.out");
     const benchmark = compareAssemblyTrees(".benchmark-assets/cdk.out");
     const differences = [...verification.differences, ...benchmark.differences];
-    const expectedChanges =
-      expectChangesPath === undefined ? undefined : loadExpectedChanges(expectChangesPath);
-
-    // Declaration contents join the same accumulator so one manifest covers
-    // every acknowledged change and still has to match exactly in both
-    // directions. Runtime exports and entrypoints stay fail-fast: they are
-    // shape, not content.
     const declarationCount = comparePublicDeclarations(differences);
-    evaluateSynthesisContract(differences, expectedChanges);
+    evaluateSynthesisContract(differences);
     await compareRuntimeExports();
     comparePackageEntrypoints();
     console.log(
@@ -160,10 +152,15 @@ function buildContract(root) {
   for (const generated of ["dist", "lib", ".verification-assets", ".benchmark-assets"]) {
     rmSync(join(root, generated), { recursive: true, force: true });
   }
-  run("pnpm", ["build"], root);
   run("pnpm", ["build:package"], root);
   run("pnpm", ["verify", "synth"], root);
-  run("pnpm", ["benchmark:synth"], root);
+  // Older baselines predate the no-rebuild script.
+  const { scripts } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  run(
+    "pnpm",
+    [scripts["benchmark:synth:built"] ? "benchmark:synth:built" : "benchmark:synth"],
+    root,
+  );
 }
 
 export function comparePublicDeclarations(
@@ -173,8 +170,6 @@ export function comparePublicDeclarations(
 ) {
   const baselinePaths = publicDeclarationPaths(baseline);
   const currentPaths = publicDeclarationPaths(current);
-  // Relocated public types can add or remove declaration files. Each changed
-  // file requires its own exact acknowledgement, just like changed contents.
   const paths = [...new Set([...baselinePaths, ...currentPaths])].sort();
   for (const relativePath of paths) {
     const baselineFile = join(baseline, "lib", relativePath);
@@ -271,67 +266,8 @@ export function collectAssemblyDifferences(baselineDirectory, currentDirectory, 
   return differences;
 }
 
-function loadExpectedChanges(relativePath) {
-  const manifestPath = resolve(repositoryRoot, relativePath);
-  if (!existsSync(manifestPath)) {
-    throw new Error(`--expect-changes manifest does not exist: ${relativePath}`);
-  }
-  try {
-    return JSON.parse(readFileSync(manifestPath, "utf8"));
-  } catch (error) {
-    throw new Error(
-      `--expect-changes manifest is not valid JSON: ${relativePath} (${error.message})`,
-    );
-  }
-}
-
-export function evaluateSynthesisContract(differences, expectedChanges) {
-  if (expectedChanges === undefined) {
-    if (differences.length === 0) {
-      return;
-    }
-    throw new Error(
-      `${formatAssemblyDifferences(differences)}\n` +
-        "Acknowledge intentional synthesis changes in contract/expected-synthesis-changes.json " +
-        "and pass --expect-changes, or keep the synthesis byte-identical.",
-    );
-  }
-  const problems = [];
-  if (
-    expectedChanges === null ||
-    typeof expectedChanges !== "object" ||
-    Array.isArray(expectedChanges)
-  ) {
-    throw new Error(
-      "Expected synthesis changes manifest must be a JSON object mapping each changed label " +
-        "to a non-empty reason string.",
-    );
-  }
-  for (const [label, reason] of Object.entries(expectedChanges)) {
-    if (typeof reason !== "string" || reason.trim() === "") {
-      problems.push(`${label}: reason must be a non-empty string`);
-    }
-  }
-  const observed = new Set(differences.map(({ label }) => label));
-  const expected = new Set(Object.keys(expectedChanges));
-  for (const difference of differences) {
-    if (!expected.has(difference.label)) {
-      problems.push(
-        `${difference.label}: changed but not listed in the expected changes manifest (${difference.detail})`,
-      );
-    }
-  }
-  for (const label of expected) {
-    if (!observed.has(label)) {
-      problems.push(`${label}: listed in the expected changes manifest but did not change`);
-    }
-  }
-  if (problems.length > 0) {
-    throw new Error(
-      "Expected synthesis changes do not match observed changes:\n" +
-        problems.map((problem) => `  - ${problem}`).join("\n"),
-    );
-  }
+export function evaluateSynthesisContract(differences) {
+  if (differences.length > 0) throw new Error(formatAssemblyDifferences(differences));
 }
 
 function formatAssemblyDifferences(differences) {

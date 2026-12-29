@@ -235,4 +235,4 @@ Control-adjusted Δ = ((Shin after / Shin before) / (AWS after / AWS before) −
 - The run provider architecture bounds the conclusion; the arm64 Shin matrix establishes no x86 provider performance result. Ordinary canonical profiles measure normal listing/cleanup work; they do not cover pathological long encoded keys or establish edge-key correctness.
 - Complete validated ledgers do not prove real-world CloudFormation replacement correctness. The benchmark evidence retains the exact run identities and cleanup outcome; deployed correctness remains a separate verification boundary.
 
-The complete sanitized telemetry remains in results.jsonl, joined through runs.jsonl. The current upstream comparison is [ci-report.md](ci-report.md), and current provider telemetry is [ci-telemetry.md](ci-telemetry.md). The reviewed performance decision is in [the benchmark page](../docs/benchmark.md#destination-listing-performance-review).
+The [historical ledgers](../archive/README.md#benchmark-ledgers-through-november-2026) preserve the original measurements and provider summaries. See the [benchmark page](../docs/benchmark.md) for the decision.

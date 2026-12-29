@@ -196,6 +196,10 @@ Write one JSON object per measured phase to `benchmarks/results.jsonl`, and one 
 
 `AGENTS.md` owns the evidence persistence and provenance policy. Operationally: benchmark the implementation commit once it is on `main`, then open a follow-up evidence PR containing the updated `benchmarks/results.jsonl`, matching `benchmarks/runs.jsonl`, and human benchmark page. This includes completed diagnostic AWS runs used to evaluate a change; their sanitized evidence must not remain only in external scratch.
 
+The hosted workflow returns a complete artifact for review. Follow the [import instructions](../../../benchmarks/README.md#reports) within 14 days. Run `pnpm benchmark:import <actions-run-id>` with the matching `--config` for targeted results. Add `--refresh` only for the paired canonical run selected for the human pages. The original manifest and both ledger digests remain required after relocation. Keep full generated report and telemetry tables in the artifact. Commit the sanitized ledgers, generated summaries, charts and human decision. Archive superseded runs together with their run records only after checking all referenced comparison and chart inputs.
+
+Use the narrowest approved matrix that exercises a changed path. A version bump, documentation or workflow change alone requires no AWS run. Retain the paired before/after and upstream comparison requirement for performance-sensitive provider changes.
+
 Evidence lives in **two** files. `benchmarks/runs.jsonl` holds one record per (`runId` × `implementation`) with everything constant across that run's samples; `benchmarks/results.jsonl` holds one record per sample with only what varies. A sample's `runId` must resolve to a run record.
 
 Run record (`runs.jsonl`): `runId`, `implementation`, `snapshotDate`, `region`, `cleanup`, and the grouped `config` (`benchmarkConfigSha256`, `memoryMeasurementScope`), `environment` (node/pnpm versions, execution-environment, dependency-lock, application-build and source-tree digests, `executionEnvironmentFresh`, `gitDirty`), `cdk` (`cliVersion`, `cliInstalledSha256`, `libVersion`, `libInstalledSha256`, `constructsInstalledSha256`) and `provider` objects. `provider` carries `packageVersion`, `architecture`, `runtime`, `handler` and `codeSha256` for **both** implementations — the AWS values describe the upstream `BucketDeployment` Lambda and are measured evidence. Shin runs additionally carry `provider.implementationCommit` and the whole `provider.bootstrap` object; AWS runs omit those two.
@@ -247,7 +251,7 @@ The comparison table should show, per phase and metric:
 Generate reports with:
 
 ```bash
-pnpm benchmark:comparison-report -- --input-file benchmarks/results.jsonl --run-id <run-uuid> --config <matching-config.json> --scratch-root <external-run-directory> --asset-profile mixed --lambda-memory-mb 2048 --transfer-max-concurrency 64
+pnpm benchmark:comparison-report -- --input-file <external-run-directory>/results.jsonl --run-id <run-uuid> --config <matching-config.json> --scratch-root <external-run-directory> --output-file /tmp/comparison.md --asset-profile mixed --lambda-memory-mb 2048 --transfer-max-concurrency 64
 ```
 
 ## Final Checks

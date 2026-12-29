@@ -35,7 +35,7 @@ test("strict mode fails when synthesis differs", () => {
   );
   const differences = collectAssemblyDifferences(baseline, current, RELATIVE_ROOT);
   assert.throws(
-    () => evaluateSynthesisContract(differences, undefined),
+    () => evaluateSynthesisContract(differences),
     (error) => {
       assert.match(error.message, /Synthesis differs from baseline/);
       assert.match(error.message, /out\/a\.template\.json/);
@@ -44,63 +44,8 @@ test("strict mode fails when synthesis differs", () => {
   );
 });
 
-test("acknowledgement mode passes when the observed changed labels equal the manifest", () => {
-  const { baseline, current } = fixturePair(
-    {
-      "a.template.json": JSON.stringify({ Resources: { A: {} } }),
-      "b.template.json": JSON.stringify({ Resources: { B: {} } }),
-    },
-    {
-      "a.template.json": JSON.stringify({ Resources: { A: { Changed: true } } }),
-      "b.template.json": JSON.stringify({ Resources: { B: {} } }),
-    },
-  );
-  const differences = collectAssemblyDifferences(baseline, current, RELATIVE_ROOT);
-  assert.deepEqual(
-    differences.map(({ label }) => label),
-    ["out/a.template.json"],
-  );
-  assert.doesNotThrow(() =>
-    evaluateSynthesisContract(differences, {
-      "out/a.template.json": "renamed resource A",
-    }),
-  );
-});
-
-test("acknowledgement mode fails when the manifest lists a label that did not change", () => {
-  const { baseline, current } = fixturePair(
-    { "a.template.json": JSON.stringify({ Resources: { A: {} } }) },
-    { "a.template.json": JSON.stringify({ Resources: { A: {} } }) },
-  );
-  const differences = collectAssemblyDifferences(baseline, current, RELATIVE_ROOT);
-  assert.deepEqual(differences, []);
-  assert.throws(
-    () =>
-      evaluateSynthesisContract(differences, {
-        "out/a.template.json": "expected a change that never happened",
-      }),
-    (error) => {
-      assert.match(error.message, /listed in the expected changes manifest but did not change/);
-      assert.match(error.message, /out\/a\.template\.json/);
-      return true;
-    },
-  );
-});
-
-test("acknowledgement mode fails when a change is not listed in the manifest", () => {
-  const { baseline, current } = fixturePair(
-    { "a.template.json": JSON.stringify({ Resources: { A: {} } }) },
-    { "a.template.json": JSON.stringify({ Resources: { A: { Changed: true } } }) },
-  );
-  const differences = collectAssemblyDifferences(baseline, current, RELATIVE_ROOT);
-  assert.throws(
-    () => evaluateSynthesisContract(differences, {}),
-    (error) => {
-      assert.match(error.message, /changed but not listed in the expected changes manifest/);
-      assert.match(error.message, /out\/a\.template\.json/);
-      return true;
-    },
-  );
+test("an unchanged assembly passes", () => {
+  assert.doesNotThrow(() => evaluateSynthesisContract([]));
 });
 
 test("the accumulated report names every differing label, not just the first", () => {
@@ -124,51 +69,12 @@ test("the accumulated report names every differing label, not just the first", (
     ["out/a.template.json", "out/c.template.json"],
   );
   assert.throws(
-    () => evaluateSynthesisContract(differences, undefined),
+    () => evaluateSynthesisContract(differences),
     (error) => {
       for (const label of ["out/a.template.json", "out/c.template.json"]) {
         assert.ok(error.message.includes(label), `message must name ${label}`);
       }
       assert.match(error.message, /2 place\(s\)/);
-      return true;
-    },
-  );
-});
-
-test("acknowledgement mode rejects manifest entries without a non-empty reason", () => {
-  const differences = [];
-  for (const manifest of [
-    { "out/a.template.json": "" },
-    { "out/a.template.json": "   " },
-    { "out/a.template.json": null },
-    { "out/a.template.json": 42 },
-  ]) {
-    assert.throws(
-      () => evaluateSynthesisContract(differences, manifest),
-      /reason must be a non-empty string/,
-    );
-  }
-  assert.throws(
-    () => evaluateSynthesisContract(differences, ["out/a.template.json"]),
-    /must be a JSON object/,
-  );
-});
-
-test("acknowledgement mode reports both mismatch directions in one message", () => {
-  const { baseline, current } = fixturePair(
-    { "a.template.json": JSON.stringify({ Resources: { A: {} } }) },
-    { "a.template.json": JSON.stringify({ Resources: { A: { Changed: true } } }) },
-  );
-  const differences = collectAssemblyDifferences(baseline, current, RELATIVE_ROOT);
-  assert.throws(
-    () =>
-      evaluateSynthesisContract(differences, {
-        "out/b.template.json": "expected a change that never happened",
-      }),
-    (error) => {
-      assert.match(error.message, /listed in the expected changes manifest but did not change/);
-      assert.match(error.message, /out\/b\.template\.json/);
-      assert.match(error.message, /out\/a\.template\.json/);
       return true;
     },
   );
@@ -214,7 +120,7 @@ test("prepareBootstrapArchives resolves its defaults the way the CLI calls it", 
 });
 
 for (const direction of ["added", "removed"]) {
-  test(`public declaration ${direction} requires its exact acknowledgement`, (t) => {
+  test(`public declaration ${direction} fails a refactor`, (t) => {
     const original = {
       "package.json": JSON.stringify({ files: ["lib/index.d.ts"] }),
       "lib/index.d.ts": "export {};",
@@ -235,20 +141,6 @@ for (const direction of ["added", "removed"]) {
     const differences = [];
     comparePublicDeclarations(differences, baseline, current);
     assert.deepEqual(differences, [{ label: "declaration local-build.d.ts", detail: direction }]);
-    assert.throws(() => evaluateSynthesisContract(differences, undefined), /local-build/);
-    assert.throws(() => evaluateSynthesisContract(differences, {}), /local-build/);
-    assert.doesNotThrow(() =>
-      evaluateSynthesisContract(differences, {
-        "declaration local-build.d.ts": "Move the local build interfaces.",
-      }),
-    );
-    assert.throws(
-      () =>
-        evaluateSynthesisContract(differences, {
-          "declaration local-build.d.ts": "Move the local build interfaces.",
-          "declaration index.d.ts": "Stale acknowledgement.",
-        }),
-      /did not change/,
-    );
+    assert.throws(() => evaluateSynthesisContract(differences), /local-build/);
   });
 }

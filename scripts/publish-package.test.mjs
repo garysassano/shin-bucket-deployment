@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeProvenance, packagePurl, verifyProvenance } from "./publish-package.mjs";
+import {
+  decodeProvenance,
+  packagePurl,
+  verifyBuildSource,
+  verifyProvenance,
+} from "./publish-package.mjs";
 
 const manifest = { name: "shin-bucket-deployment", version: "0.1.5" };
 const digest = { hex: "a".repeat(128) };
@@ -101,4 +106,23 @@ test("decodes a DSSE provenance payload", () => {
 
 test("encodes scoped npm package subjects", () => {
   assert.equal(packagePurl("@scope/package", "1.2.3"), "pkg:npm/%40scope/package@1.2.3");
+});
+
+test("promotion requires clean provider inputs from the tagged commit", () => {
+  const clean = {
+    architecture: "arm64",
+    sourceCommit: "a".repeat(40),
+    sourceDirty: false,
+    providerInputDirty: false,
+  };
+  verifyBuildSource(clean, "arm64", clean.sourceCommit);
+  for (const drift of [
+    { architecture: "x86_64" },
+    { sourceCommit: "b".repeat(40) },
+    { sourceDirty: true },
+    { providerInputDirty: true },
+    { sourceDirty: undefined },
+  ]) {
+    assert.throws(() => verifyBuildSource({ ...clean, ...drift }, "arm64", clean.sourceCommit));
+  }
 });

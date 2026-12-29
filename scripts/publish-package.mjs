@@ -67,6 +67,15 @@ function readPackedManifest(tarball) {
   return manifest;
 }
 
+export function verifyBuildSource(provenance, arch, sha) {
+  assert(provenance.architecture === arch, `Wrong ${arch} bootstrap architecture.`);
+  assert(provenance.sourceCommit === sha, `Wrong ${arch} bootstrap commit.`);
+  assert(
+    provenance.sourceDirty === false && provenance.providerInputDirty === false,
+    `Refusing to publish a dirty ${arch} bootstrap.`,
+  );
+}
+
 function tarballDigests(tarball) {
   const bytes = readFileSync(tarball);
   const digest = createHash("sha512").update(bytes).digest();
@@ -201,6 +210,15 @@ async function main() {
     "Packed version does not match package.json.",
   );
 
+  const sha = requiredEnv("GITHUB_SHA");
+  for (const arch of ["arm64", "x86_64"]) {
+    const file = `package/assets/bootstrap-${arch}/build-provenance.json`;
+    verifyBuildSource(
+      JSON.parse(run("tar", ["-xOf", tarball, file], { capture: true })),
+      arch,
+      sha,
+    );
+  }
   const digest = tarballDigests(tarball);
   if (await verifyPublishedPackage(manifest, digest)) {
     console.log(
