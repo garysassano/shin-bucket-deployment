@@ -26,6 +26,11 @@ test = false
 [lints.rust]
 unsafe_code = "forbid"
 
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
 # The criterion bench defines its own `main` via `criterion_main!`; with the default
 # test harness cargo would list it as a test target and never run the benchmarks.
 [[bench]]
@@ -75,7 +80,7 @@ aws-lc-rs = { version = "1", default-features = false, features = [
 aws_lambda_events = { version = "1", default-features = false, features = [
   "cloudformation",
 ] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 crc32fast = "1"
 fastrand = "2"
@@ -98,7 +103,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 lambda_runtime = "1"
 md-5 = "0.11"
 mime_guess = "2"
-quick-xml = "0.41"
+quick-xml = "0.43"
 rustls = { version = "0.23", default-features = false, features = [
   "aws_lc_rs",
   "std",
@@ -125,7 +130,7 @@ webpki-roots = "1"
 [dev-dependencies]
 allocation-counter = "0.8.1"
 criterion = "0.8"
-proptest = "1.11.0"
+proptest = "1.12.0"
 tokio = { version = "1", features = ["test-util"] }
 # Avoid `deflate`: it selects zlib-rs and changes the provider decoder in tests.
 # Reuse the production flate2 backend and retain the existing deflate64 feature.

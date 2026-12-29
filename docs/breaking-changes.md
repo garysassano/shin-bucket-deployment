@@ -4,6 +4,10 @@ This file holds authored release notes for `ShinBucketDeployment` changes that b
 
 ## Unreleased
 
+### Provider build toolchain and dependencies updated
+
+Provider archives now build with Rust 1.101.0 and Zig 0.17.1, and refresh provider crate dependencies (`base64` 0.23, `quick-xml` 0.43, and compatible lockfile updates). Their bytes and toolchain provenance change. On upgrade, stack-shared handlers and custom resources advance through the existing ownership-safe replacement path; deployment-scoped handlers update their code in place. The custom-resource wire contract is unchanged.
+
 ### Object asset hash salts are hashed by content
 
 Cataloged sources reduced an object in the `@aws-cdk/core:assetHashSalt` context to `[object Object]`, so different object salts gave the same asset hash. The salt's content is now hashed instead.

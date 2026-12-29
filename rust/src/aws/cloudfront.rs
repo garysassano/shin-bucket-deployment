@@ -84,7 +84,7 @@ impl CloudFrontClient {
         if !(200..300).contains(&status) {
             return Err(parse_cloudfront_error(status, &body));
         }
-        parse_invalidation_field(&body, b"Id").ok_or_else(|| AwsError::ResponseError {
+        parse_invalidation_field(&body, "Id").ok_or_else(|| AwsError::ResponseError {
             status,
             message: "CreateInvalidation response did not include an invalidation id".to_string(),
         })
@@ -118,7 +118,7 @@ impl CloudFrontClient {
         if !(200..300).contains(&status) {
             return Err(parse_cloudfront_error(status, &body));
         }
-        parse_invalidation_field(&body, b"Status").ok_or_else(|| AwsError::ResponseError {
+        parse_invalidation_field(&body, "Status").ok_or_else(|| AwsError::ResponseError {
             status,
             message: "GetInvalidation response did not include a status".to_string(),
         })
@@ -169,7 +169,7 @@ fn parse_cloudfront_error(status: u16, body: &[u8]) -> AwsError {
     }
 }
 
-fn parse_invalidation_field(body: &[u8], tag: &[u8]) -> Option<String> {
+fn parse_invalidation_field(body: &[u8], tag: &str) -> Option<String> {
     let mut reader = Reader::from_reader(body);
     let mut buf = Vec::new();
     let mut in_tag = false;
@@ -179,12 +179,9 @@ fn parse_invalidation_field(body: &[u8], tag: &[u8]) -> Option<String> {
             Ok(Event::Start(e)) if e.local_name().as_ref() == tag => in_tag = true,
             Ok(Event::End(e)) if e.local_name().as_ref() == tag => return Some(value),
             Ok(Event::Text(e)) if in_tag => {
-                if let Ok(text) = e.decode() {
-                    let unescaped = quick_xml::escape::unescape(&text)
-                        .map(|cow| cow.into_owned())
-                        .unwrap_or_else(|_| text.into_owned());
-                    value.push_str(&unescaped);
-                }
+                let unescaped = quick_xml::escape::unescape(&e)
+                    .unwrap_or(std::borrow::Cow::Borrowed(e.as_ref()));
+                value.push_str(&unescaped);
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}

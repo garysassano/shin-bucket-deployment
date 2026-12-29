@@ -329,7 +329,7 @@ impl S3Client {
             return Err(parse_s3_error_response(response).await);
         }
         let body = collect_response_body(status, response.into_body()).await?;
-        parse_single_xml_element(&body, b"UploadId").ok_or_else(|| AwsError::ResponseError {
+        parse_single_xml_element(&body, "UploadId").ok_or_else(|| AwsError::ResponseError {
             status,
             message: "CreateMultipartUpload response missing UploadId".to_string(),
         })
@@ -443,7 +443,7 @@ impl S3Client {
         if let Some(err) = try_parse_embedded_s3_error(status, &body) {
             return Err(err);
         }
-        let etag = parse_single_xml_element(&body, b"ETag");
+        let etag = parse_single_xml_element(&body, "ETag");
         Ok(PutObjectOutput {
             etag,
             server_side_encryption: sse,
@@ -838,7 +838,7 @@ fn try_parse_embedded_s3_error(status: u16, body: &[u8]) -> Option<AwsError> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                is_error_root = e.local_name().as_ref() == b"Error";
+                is_error_root = e.local_name().as_ref() == "Error";
                 break;
             }
             Ok(Event::Eof) => break,
@@ -871,19 +871,16 @@ pub(crate) fn parse_xml_error_fields(body: &[u8]) -> Option<(Option<String>, Opt
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                b"Error" => saw_error = true,
-                b"Code" if saw_error => current = Some("code"),
-                b"Message" if saw_error => current = Some("message"),
+                "Error" => saw_error = true,
+                "Code" if saw_error => current = Some("code"),
+                "Message" if saw_error => current = Some("message"),
                 _ => {}
             },
             Ok(Event::End(_)) => current = None,
             Ok(Event::Text(e)) => {
-                if let Some(field) = current
-                    && let Ok(text) = e.decode()
-                {
-                    let unescaped = quick_xml::escape::unescape(&text)
-                        .map(|cow| cow.into_owned())
-                        .unwrap_or_else(|_| text.into_owned());
+                if let Some(field) = current {
+                    let unescaped = quick_xml::escape::unescape(&e)
+                        .unwrap_or(std::borrow::Cow::Borrowed(e.as_ref()));
                     match field {
                         "code" => code.get_or_insert_with(String::new).push_str(&unescaped),
                         "message" => message.get_or_insert_with(String::new).push_str(&unescaped),
@@ -900,7 +897,7 @@ pub(crate) fn parse_xml_error_fields(body: &[u8]) -> Option<(Option<String>, Opt
     saw_error.then_some((code, message))
 }
 
-fn parse_single_xml_element(body: &[u8], tag: &[u8]) -> Option<String> {
+fn parse_single_xml_element(body: &[u8], tag: &str) -> Option<String> {
     let mut reader = Reader::from_reader(body);
     let mut buf = Vec::new();
     let mut in_tag = false;
@@ -912,12 +909,9 @@ fn parse_single_xml_element(body: &[u8], tag: &[u8]) -> Option<String> {
                 return Some(value);
             }
             Ok(Event::Text(e)) if in_tag => {
-                if let Ok(text) = e.decode() {
-                    let unescaped = quick_xml::escape::unescape(&text)
-                        .map(|cow| cow.into_owned())
-                        .unwrap_or_else(|_| text.into_owned());
-                    value.push_str(&unescaped);
-                }
+                let unescaped = quick_xml::escape::unescape(&e)
+                    .unwrap_or(std::borrow::Cow::Borrowed(e.as_ref()));
+                value.push_str(&unescaped);
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -942,23 +936,23 @@ fn parse_list_objects_v2_xml(status: u16, body: &[u8]) -> Result<ListObjectsV2Ou
             Ok(Event::Start(e)) => {
                 let name = e.local_name();
                 match name.as_ref() {
-                    b"Contents" => {
+                    "Contents" => {
                         in_contents = true;
                         current_object = ListedObject::default();
                     }
-                    b"IsTruncated" if !in_contents => {
+                    "IsTruncated" if !in_contents => {
                         current_field = Some("is_truncated");
                         text_acc.clear();
                     }
-                    b"Key" if in_contents => {
+                    "Key" if in_contents => {
                         current_field = Some("key");
                         text_acc.clear();
                     }
-                    b"ETag" if in_contents => {
+                    "ETag" if in_contents => {
                         current_field = Some("etag");
                         text_acc.clear();
                     }
-                    b"Size" if in_contents => {
+                    "Size" if in_contents => {
                         current_field = Some("size");
                         text_acc.clear();
                     }
@@ -967,7 +961,7 @@ fn parse_list_objects_v2_xml(status: u16, body: &[u8]) -> Result<ListObjectsV2Ou
             }
             Ok(Event::End(e)) => {
                 let name = e.local_name();
-                if name.as_ref() == b"Contents" && in_contents {
+                if name.as_ref() == "Contents" && in_contents {
                     in_contents = false;
                     output.contents.push(std::mem::take(&mut current_object));
                 } else if let Some(field) = current_field.take() {
@@ -982,16 +976,11 @@ fn parse_list_objects_v2_xml(status: u16, body: &[u8]) -> Result<ListObjectsV2Ou
                 }
             }
             Ok(Event::Text(e)) if current_field.is_some() => {
-                let decoded = e.decode().map_err(|err| AwsError::ResponseError {
-                    status,
-                    message: format!("invalid UTF-8 in ListObjectsV2 XML: {err}"),
-                })?;
-                let unescaped = quick_xml::escape::unescape(&decoded).map_err(|err| {
-                    AwsError::ResponseError {
+                let unescaped =
+                    quick_xml::escape::unescape(&e).map_err(|err| AwsError::ResponseError {
                         status,
                         message: format!("invalid XML entity in ListObjectsV2: {err}"),
-                    }
-                })?;
+                    })?;
                 if contains_xml_1_0_illegal_control_char(&unescaped) {
                     return Err(AwsError::ResponseError {
                         status,
@@ -1002,11 +991,7 @@ fn parse_list_objects_v2_xml(status: u16, body: &[u8]) -> Result<ListObjectsV2Ou
                 text_acc.push_str(&unescaped);
             }
             Ok(Event::GeneralRef(e)) if current_field.is_some() => {
-                let raw = e.decode().map_err(|err| AwsError::ResponseError {
-                    status,
-                    message: format!("invalid XML entity in ListObjectsV2: {err}"),
-                })?;
-                append_xml_entity(&mut text_acc, &raw, status)?;
+                append_xml_entity(&mut text_acc, &e, status)?;
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -1039,7 +1024,7 @@ fn parse_delete_objects_xml(status: u16, body: &[u8]) -> Result<DeleteObjectsOut
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                b"Error" => {
+                "Error" => {
                     in_error = true;
                     current = DeleteErrorEntry {
                         key: None,
@@ -1047,22 +1032,22 @@ fn parse_delete_objects_xml(status: u16, body: &[u8]) -> Result<DeleteObjectsOut
                         message: None,
                     };
                 }
-                b"Key" if in_error => {
+                "Key" if in_error => {
                     field = Some("key");
                     text_acc.clear();
                 }
-                b"Code" if in_error => {
+                "Code" if in_error => {
                     field = Some("code");
                     text_acc.clear();
                 }
-                b"Message" if in_error => {
+                "Message" if in_error => {
                     field = Some("message");
                     text_acc.clear();
                 }
                 _ => {}
             },
             Ok(Event::End(e)) => {
-                if e.local_name().as_ref() == b"Error" && in_error {
+                if e.local_name().as_ref() == "Error" && in_error {
                     in_error = false;
                     output.errors.push(current);
                     current = DeleteErrorEntry {
@@ -1081,19 +1066,12 @@ fn parse_delete_objects_xml(status: u16, body: &[u8]) -> Result<DeleteObjectsOut
                 }
             }
             Ok(Event::Text(e)) if field.is_some() => {
-                if let Ok(decoded) = e.decode() {
-                    let unescaped = quick_xml::escape::unescape(&decoded)
-                        .map(|cow| cow.into_owned())
-                        .unwrap_or_else(|_| decoded.into_owned());
-                    text_acc.push_str(&unescaped);
-                }
+                let unescaped = quick_xml::escape::unescape(&e)
+                    .unwrap_or(std::borrow::Cow::Borrowed(e.as_ref()));
+                text_acc.push_str(&unescaped);
             }
             Ok(Event::GeneralRef(e)) if field.is_some() => {
-                let raw = e.decode().map_err(|err| AwsError::ResponseError {
-                    status,
-                    message: format!("invalid XML entity in DeleteObjects: {err}"),
-                })?;
-                append_xml_entity(&mut text_acc, &raw, status)?;
+                append_xml_entity(&mut text_acc, &e, status)?;
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -1121,35 +1099,28 @@ fn parse_bucket_tagging_xml(status: u16, body: &[u8]) -> Result<Vec<String>, Aws
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                b"Tag" => in_tag = true,
-                b"Key" if in_tag => {
+                "Tag" => in_tag = true,
+                "Key" if in_tag => {
                     in_key = true;
                     text_acc.clear();
                 }
                 _ => {}
             },
             Ok(Event::End(e)) => match e.local_name().as_ref() {
-                b"Tag" => in_tag = false,
-                b"Key" if in_key => {
+                "Tag" => in_tag = false,
+                "Key" if in_key => {
                     in_key = false;
                     keys.push(std::mem::take(&mut text_acc));
                 }
                 _ => {}
             },
             Ok(Event::Text(e)) if in_key => {
-                if let Ok(decoded) = e.decode() {
-                    let unescaped = quick_xml::escape::unescape(&decoded)
-                        .map(|cow| cow.into_owned())
-                        .unwrap_or_else(|_| decoded.into_owned());
-                    text_acc.push_str(&unescaped);
-                }
+                let unescaped = quick_xml::escape::unescape(&e)
+                    .unwrap_or(std::borrow::Cow::Borrowed(e.as_ref()));
+                text_acc.push_str(&unescaped);
             }
             Ok(Event::GeneralRef(e)) if in_key => {
-                let raw = e.decode().map_err(|err| AwsError::ResponseError {
-                    status,
-                    message: format!("invalid XML entity in GetBucketTagging: {err}"),
-                })?;
-                append_xml_entity(&mut text_acc, &raw, status)?;
+                append_xml_entity(&mut text_acc, &e, status)?;
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
