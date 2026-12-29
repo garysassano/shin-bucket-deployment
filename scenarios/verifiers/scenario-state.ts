@@ -20,6 +20,13 @@ const LARGE_OBJECT_BYTES = 24 * 1024 * 1024;
 // scenarios/apps/scale/large-archive-app.ts produces today; re-derive whenever
 // that generator changes.
 const LARGE_OBJECT_SHA256 = "78eabf6d4049d2e5b9e72c1ecef2469e0b72262be137e234779ad46655fa378a";
+const MULTIPART_OBJECT_BYTES = 34 * 1024 * 1024;
+// Snapshot of deterministicBytes(34 MiB) in
+// scenarios/apps/scale/multipart-archive-app.ts; re-derive whenever that
+// generator changes.
+const MULTIPART_OBJECT_SHA256 = "c10de4b69cc095ed3bd80f4dc82dd93a33957269f6e812a6bf12668a330716b8";
+const MULTIPART_OBJECT_MD5 = "6f12287272f28f0f907db14c515ab754";
+const MULTIPART_OBJECT_ETAG = "bd693599271d1cd985cadc5bba14d82c-5";
 const INFO_ZIP_BYTES = 196;
 const INFO_ZIP_SHA256 = "dea0ccf95b561cc7f336e7fb60f8903c97e9d455a085e00483b08384ed61cb81";
 const CLOUD_FRONT_ATTEMPTS = 30;
@@ -244,6 +251,32 @@ const SCENARIO_ASSERTIONS: Readonly<Record<string, ScenarioAssertion>> = {
         bucket,
         "large-archive/index.html",
         "<!doctype html><title>large archive verification</title>\n",
+      ),
+    ]);
+  },
+  "multipart-archive": async ({ outputs, api }) => {
+    const bucket = requiredOutput(outputs, "BucketName");
+    const key = requiredOutput(outputs, "MultipartObjectKey");
+    await assertExactKeys(api, bucket, "multipart-archive/", [
+      "multipart-archive/assets/multipart.bin",
+      "multipart-archive/index.html",
+    ]);
+    const body = Buffer.from(await api.getObject(bucket, key));
+    if (body.length !== MULTIPART_OBJECT_BYTES || sha256(body) !== MULTIPART_OBJECT_SHA256) {
+      throw new Error("The multipart archive object did not match its expected length and digest.");
+    }
+    await Promise.all([
+      assertObjectMetadata(api, bucket, key, {
+        contentLength: MULTIPART_OBJECT_BYTES,
+        etag: MULTIPART_OBJECT_ETAG,
+        shinContentMd5: MULTIPART_OBJECT_MD5,
+        serverSideEncryption: "AES256",
+      }),
+      assertObjectBody(
+        api,
+        bucket,
+        "multipart-archive/index.html",
+        "<!doctype html><title>multipart archive verification</title>\n",
       ),
     ]);
   },

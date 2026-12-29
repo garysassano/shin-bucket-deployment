@@ -10,6 +10,8 @@ import {
 export type ObjectMetadata = {
   readonly contentLength?: number;
   readonly contentType?: string;
+  readonly etag?: string;
+  readonly shinContentMd5?: string;
   readonly checksumSha256?: string;
   readonly checksumType?: string;
   readonly serverSideEncryption?: string;
@@ -45,6 +47,8 @@ export class AwsVerificationApi implements VerificationApi {
     return {
       contentLength: response.ContentLength,
       contentType: response.ContentType,
+      etag: response.ETag?.trim().replace(/^"|"$/g, "").toLowerCase(),
+      shinContentMd5: response.Metadata?.["shin-content-md5"],
       checksumSha256: response.ChecksumSHA256,
       checksumType: response.ChecksumType,
       serverSideEncryption: response.ServerSideEncryption,
