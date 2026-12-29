@@ -43,7 +43,7 @@ Only README-linked snapshot SVGs are committed under `benchmarks/snapshots`. The
 <!-- benchmark-ci:start -->
 ## Latest Canonical CI Benchmark
 
-GitHub Actions last published a complete five-repetition canonical run dated 2026-12-22 (run `448771d6-71de-4cca-a29c-f9351839a366`).
+GitHub Actions last published a complete five-repetition canonical run dated 2026-12-29 (run `352033a2-7ddd-49d0-9043-194a1944ea60`).
 
 - [Comparison report](ci-report.md)
 - [Shin provider telemetry](ci-telemetry.md)
