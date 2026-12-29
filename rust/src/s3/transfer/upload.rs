@@ -522,7 +522,6 @@ async fn upload_large_entry_multipart(
         // Release the entry's planned block claims since we skipped reading it.
         let _claim = store.claim_zip_entry_attempt(plan);
         context.stats.add_catalog_skip();
-        context.stats.add_skipped_object();
         return Ok(());
     }
 

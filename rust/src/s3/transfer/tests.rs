@@ -1657,7 +1657,26 @@ async fn deploy_large_entry(
     entry_md5: Option<String>,
     completed_encryption: &'static str,
 ) -> (Result<()>, Vec<RecordedRequest>) {
+    let (result, requests, _) =
+        run_multipart(size, entry_md5, completed_encryption, None, |_, _| None).await;
+    (result, requests)
+}
+
+async fn run_multipart(
+    size: usize,
+    entry_md5: Option<String>,
+    completed_encryption: &'static str,
+    destination: Option<DestinationObject>,
+    respond: impl Fn(&RecordedRequest, &str) -> Option<Response<HttpBody>> + Send + Sync + 'static,
+) -> (Result<()>, Vec<RecordedRequest>, Arc<DeploymentStats>) {
     let content = vec![0_u8; size];
+    let mut digest = Md5::new();
+    let parts = content.chunks(8 * 1024 * 1024);
+    let count = parts.len();
+    for part in parts {
+        digest.update(Md5::digest(part));
+    }
+    let etag = format!("{}-{count}", finalize_digest(digest));
     let zip = zip_from_entry("large.bin", &content);
     let mut plan = zip_plan_from_archive(&zip, "large.bin");
     plan.trusted_integrity = entry_md5.map(|md5| TrustedEntryIntegrity {
@@ -1669,6 +1688,9 @@ async fn deploy_large_entry(
     let source_zip = zip.clone();
     let http = HttpClient::from_handler(move |request| {
         recorded.lock().unwrap().push(request.clone());
+        if let Some(response) = respond(request, &etag) {
+            return response;
+        }
         let uri = request.uri();
         let ok = Response::builder().status(200);
         let response = match request.method() {
@@ -1708,7 +1730,7 @@ async fn deploy_large_entry(
             }
             "POST" => ok
                 .header("x-amz-server-side-encryption", completed_encryption)
-                .body(HttpBody::from("<CompleteMultipartUploadResult/>")),
+                .body(HttpBody::from(format!("<CompleteMultipartUploadResult><ETag>&quot;{etag}&quot;</ETag></CompleteMultipartUploadResult>").into_bytes())),
             "DELETE" => Response::builder().status(204).body(HttpBody::empty()),
             method => panic!("unexpected {method} {uri}"),
         };
@@ -1722,16 +1744,25 @@ async fn deploy_large_entry(
         .source;
     let mut request = DeploymentRequest::for_test();
     request.extract = true;
+    request.runtime.put_object_retry = test_retry_options();
+    request
+        .runtime
+        .put_object_retry
+        .slowdown_retry_base_delay_ms = 25;
+    request.runtime.put_object_retry.slowdown_retry_max_delay_ms = 25;
+    let destinations = destination
+        .map(|object| HashMap::from([(plan.relative_key.clone(), object)]))
+        .unwrap_or_default();
     let result = upload_zip_entries(
         &state,
         &[SourceArchive { source, tail: None }],
         &request,
         BTreeMap::from([(0_usize, vec![plan])]),
-        &HashMap::new(),
+        &destinations,
         SourceByteBudget::new(256 * 1024 * 1024, Arc::clone(&stats), false)
             .expect("valid test source budget"),
         TransferExecution {
-            stats,
+            stats: Arc::clone(&stats),
             deadlines: InvocationDeadlines::from_remaining_at(
                 TokioInstant::now(),
                 Duration::from_secs(120),
@@ -1740,7 +1771,44 @@ async fn deploy_large_entry(
     )
     .await;
     let requests = std::mem::take(&mut *requests.lock().unwrap());
-    (result, requests)
+    (result, requests, stats)
+}
+
+const LARGE_ENTRY_SIZE: usize = 32 * 1024 * 1024;
+
+#[tokio::test]
+async fn multipart_catalog_head_skips_exactly_once() {
+    let md5 = md5_hex(&vec![0; LARGE_ENTRY_SIZE]);
+    let destination = DestinationObject {
+        size: Some(LARGE_ENTRY_SIZE as u64),
+        etag: Some("different-4".to_owned()),
+    };
+    let (result, requests, stats) = run_multipart(
+        LARGE_ENTRY_SIZE,
+        Some(md5.clone()),
+        "AES256",
+        Some(destination),
+        move |request, _| {
+            (request.method() == "HEAD").then(|| {
+                Response::builder()
+                    .status(200)
+                    .header("content-length", LARGE_ENTRY_SIZE)
+                    .header("x-amz-meta-shin-content-md5", &md5)
+                    .body(HttpBody::empty())
+                    .unwrap()
+            })
+        },
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| matches!(r.method(), "GET" | "HEAD"))
+    );
+    let snapshot = stats.snapshot("Update", "SUCCESS", &DeploymentRequest::for_test());
+    assert_eq!(snapshot.counts.skipped_objects, 1);
+    assert_eq!(snapshot.counts.catalog_skips, 1);
 }
 
 #[tokio::test]
