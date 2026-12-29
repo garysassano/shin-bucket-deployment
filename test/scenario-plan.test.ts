@@ -241,6 +241,16 @@ describe("scenario planner", () => {
     ).toBe("pnpm verify destroy simple -- --parameters 'Example:Value=hello world'");
   });
 
+  it("parallelizes verification synthesis by default with quiet CDK output", () => {
+    const plan = planFor(["verify", "synth"]);
+    expect(plan.concurrency).toBe(4);
+    expect(planFor(["verify", "synth", "--concurrency", "1"]).concurrency).toBe(1);
+    const first = plan.groups[0]?.runs[0];
+    expect(first).toBeDefined();
+    if (first === undefined) throw new Error("Expected a synth run.");
+    expect(scenarioCdkArgs("/repo", first)).toContain("--quiet");
+  });
+
   it("expands benchmark configurations in stable order", () => {
     const plan = planFor([
       "benchmark",
