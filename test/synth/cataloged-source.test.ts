@@ -17,8 +17,10 @@ import { join } from "node:path";
 import {
   App,
   AssetHashType,
+  BundlingOutput,
   CfnParameter,
   DefaultStackSynthesizer,
+  DockerImage,
   type FileAssetLocation,
   type FileAssetSource,
   IgnoreMode,
@@ -704,8 +706,21 @@ describe("cataloged directory assets", () => {
     };
 
     expect(() =>
-      destination({ bundling: { image: {} } } as unknown as CatalogedAssetOptions),
-    ).toThrow(/does not support bundling/);
+      destination({
+        bundling: {
+          image: DockerImage.fromRegistry("scratch"),
+          outputType: BundlingOutput.ARCHIVED,
+        },
+      }),
+    ).toThrow(/requires directory output/);
+    expect(() =>
+      destination({
+        bundling: {
+          image: DockerImage.fromRegistry("scratch"),
+          outputType: BundlingOutput.SINGLE_FILE,
+        },
+      }),
+    ).toThrow(/requires directory output/);
     expect(() =>
       destination({ followSymlinks: SymlinkFollowMode.NEVER } as unknown as CatalogedAssetOptions),
     ).toThrow(/does not support followSymlinks/);
@@ -715,6 +730,130 @@ describe("cataloged directory assets", () => {
     expect(() => destination({ assetHashType: AssetHashType.CUSTOM })).toThrow(
       /requires assetHash/,
     );
+  });
+
+  test("catalogs bundled directory output from local bundling and removes scratch", () => {
+    const source = writeFixture({ "src.txt": "raw input" });
+    const options: CatalogedAssetOptions = {
+      exclude: ["assets/**"],
+      bundling: {
+        image: DockerImage.fromRegistry("scratch"),
+        local: {
+          tryBundle(outputDir: string): boolean {
+            mkdirSync(join(outputDir, "assets"), { recursive: true });
+            writeFileSync(join(outputDir, "index.html"), "<h1>bundled</h1>");
+            writeFileSync(join(outputDir, "assets", "app.js"), "console.log('bundled');");
+            return true;
+          },
+        },
+      },
+    };
+    const stagingDir = catalogedSourceStagingDirectory(source, options);
+    const result = synthesizeCatalog(source, options);
+
+    expect(existsSync(stagingDir)).toBe(false);
+    expect(result.archiveEntries.map((entry) => entry.name)).toEqual([
+      "assets/app.js",
+      "index.html",
+      ".shin/catalog.v1.json",
+    ]);
+    const parsed = JSON.parse(result.catalog) as {
+      version: number;
+      entries: Array<{ path: string; size: number; md5: string }>;
+    };
+    expect(parsed.version).toBe(1);
+    expect(parsed.entries.map((entry) => entry.path)).toEqual(["assets/app.js", "index.html"]);
+    expect(customResourceProperties(result.stack).SourceCatalogs).toEqual([
+      { Version: 1, Sha256: result.catalogSha256 },
+    ]);
+  });
+
+  test("rejects empty or single-zip bundled output and cleans up scratch", () => {
+    const source = writeFixture({ "src.txt": "raw" });
+    const emptyOptions: CatalogedAssetOptions = {
+      bundling: {
+        image: DockerImage.fromRegistry("scratch"),
+        local: {
+          tryBundle(): boolean {
+            return true;
+          },
+        },
+      },
+    };
+    expect(() => synthesizeCatalog(source, emptyOptions)).toThrow(/did not produce any output/);
+    expect(existsSync(catalogedSourceStagingDirectory(source, emptyOptions))).toBe(false);
+
+    const zipOptions = {
+      bundling: {
+        image: DockerImage.fromRegistry("scratch"),
+        local: {
+          tryBundle(outputDir: string): boolean {
+            writeFileSync(join(outputDir, "bundle.zip"), "PK");
+            return true;
+          },
+        },
+      },
+    };
+    expect(() => synthesizeCatalog(source, zipOptions)).toThrow(/produced an archive/);
+    expect(existsSync(catalogedSourceStagingDirectory(source, zipOptions))).toBe(false);
+    const explicit = synthesizeCatalog(source, {
+      bundling: { ...zipOptions.bundling, outputType: BundlingOutput.NOT_ARCHIVED },
+    });
+    expect(explicit.archiveEntries.map((entry) => entry.name)).toEqual([
+      "bundle.zip",
+      ".shin/catalog.v1.json",
+    ]);
+  });
+
+  test("separates local bundlers with the same source, image and options", () => {
+    const source = writeFixture({ "src.txt": "input" });
+    const stack = new Stack(new App({ outdir: tempDirectory("shin-two-bundles-") }), "Bundles");
+    const bundle = (contents: string) =>
+      Source.asset(source, {
+        bundling: {
+          image: DockerImage.fromRegistry("scratch"),
+          local: {
+            tryBundle(outputDir) {
+              writeFileSync(join(outputDir, "index.html"), contents);
+              return true;
+            },
+          },
+        },
+      });
+    new ShinBucketDeployment(stack, "Deploy", {
+      destination: { bucket: new Bucket(stack, "Dest") },
+      sources: [bundle("one"), bundle("two")],
+    });
+    const catalogs = customResourceProperties(stack).SourceCatalogs as { Sha256: string }[];
+    expect(catalogs).toHaveLength(2);
+    expect(catalogs[0]?.Sha256).not.toEqual(catalogs[1]?.Sha256);
+  });
+
+  test("does not catalog raw sources when the CLI skips bundling for this stack", () => {
+    const source = writeFixture({ "private.txt": "input" });
+    const stack = new Stack(
+      new App({
+        outdir: tempDirectory("shin-skip-bundle-"),
+        context: { "aws:cdk:bundling-stacks": [] },
+      }),
+      "Skipped",
+    );
+    new ShinBucketDeployment(stack, "Deploy", {
+      destination: { bucket: new Bucket(stack, "Dest") },
+      sources: [
+        Source.asset(source, {
+          bundling: {
+            image: DockerImage.fromRegistry("scratch"),
+            local: {
+              tryBundle() {
+                throw new Error("unexpected bundling");
+              },
+            },
+          },
+        }),
+      ],
+    });
+    expect(customResourceProperties(stack).SourceCatalogs).toBeUndefined();
   });
 
   test.each([
@@ -981,7 +1120,6 @@ describe("cataloged directory assets", () => {
 
 function typecheckCatalogedOptions(): void {
   const bundling = {} as AssetOptions["bundling"];
-  // @ts-expect-error cataloged assets reject bundling at compile time
   Source.asset("directory", { embeddedCatalog: true, bundling });
   // @ts-expect-error cataloged assets reject symlink following at compile time
   Source.asset("directory", { followSymlinks: SymlinkFollowMode.NEVER });

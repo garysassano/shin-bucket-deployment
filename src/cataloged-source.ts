@@ -11,7 +11,17 @@ import {
   type SourceConfig,
   type SourceDataOptions,
 } from "aws-cdk-lib/aws-s3-deployment";
-import { AssetHashType, IgnoreMode, IgnoreStrategy, Token } from "aws-cdk-lib/core";
+import {
+  AssetHashType,
+  AssetStaging,
+  BundlingOutput,
+  FileAssetPackaging,
+  IgnoreMode,
+  IgnoreStrategy,
+  Names,
+  Stack,
+  Token,
+} from "aws-cdk-lib/core";
 import { DISABLE_ASSET_STAGING_CONTEXT } from "aws-cdk-lib/cx-api";
 import type { Construct } from "constructs";
 import { ValidationError } from "./errors";
@@ -64,13 +74,12 @@ export function overrideCatalogedSourceFileSystemForTesting(
   };
 }
 
-type CatalogedOptions = Omit<AssetOptions, "bundling" | "followSymlinks"> & {
+type CatalogedOptions = Omit<AssetOptions, "followSymlinks"> & {
   /**
    * Include and authenticate the embedded `.shin/catalog.v1.json` optimization catalog.
    * @default true
    */
   readonly embeddedCatalog?: true;
-  readonly bundling?: never;
   readonly followSymlinks?: never;
 };
 
@@ -111,7 +120,7 @@ export class Source {
    *
    * Local directories include an authenticated `.shin/catalog.v1.json` by
    * default. Cataloged packaging requires CDK asset staging, rejects symlinks
-   * and non-regular files, does not run CDK bundling, and changes the staged
+   * and non-regular files, and changes the staged
    * ZIP bytes compared with upstream packaging. By default Shin derives a
    * collision-resistant custom asset identity during the catalog file read,
    * avoiding a second content fingerprint pass. A caller-supplied `assetHash`
@@ -121,8 +130,12 @@ export class Source {
    * a content-derived identity when a custom hash is supplied, so reusing one
    * can reuse an old staged asset.
    *
-   * Pass `embeddedCatalog:false` to delegate packaging and hash modes to CDK
-   * when bundling or symlink handling is needed. This source remains deployable
+   * With `bundling`, CDK stages the bundled directory first. Shin packages
+   * the output as emitted, without reapplying input filters. Use
+   * `BundlingOutput.NOT_ARCHIVED` to deploy a single ZIP as a file.
+   *
+   * Pass `embeddedCatalog:false` for pre-archived bundles, other CDK hash
+   * modes or symlink handling. This source remains deployable
    * but cannot use trusted catalog skips. Local ZIP files always delegate to
    * CDK without adding an authenticated catalog and must come from a trusted
    * producer.
@@ -185,6 +198,34 @@ export class Source {
         }
 
         validateCatalogedDirectoryHashOptions(scope, options);
+        const assetId = nextCatalogedAssetId(scope);
+        let inputDirectory = sourcePath;
+        let catalogOptions = options;
+        if (options?.bundling) {
+          // CDK returns the raw input directory for stacks excluded by the CLI.
+          // Let CDK produce its placeholder, without authenticating those files.
+          if (!Stack.of(scope).bundlingRequired) {
+            const { embeddedCatalog: _, ...assetOptions } = options;
+            return CdkSource.asset(path, assetOptions).bind(scope, context);
+          }
+          const staged = new AssetStaging(scope, `CatalogedBundle${assetId}`, {
+            sourcePath,
+            bundling: options.bundling,
+            assetHashType: AssetHashType.OUTPUT,
+            // CDK's staging cache serializes options, dropping local callbacks.
+            extraHash: options.bundling.local ? `${Names.uniqueId(scope)}-${assetId}` : undefined,
+          });
+          if (staged.packaging !== FileAssetPackaging.ZIP_DIRECTORY) {
+            throw new ValidationError(
+              "ShinBucketDeploymentCatalogedSourceBundling",
+              "Cataloged Source.asset bundling produced an archive. Use BundlingOutput.NOT_ARCHIVED to include it as a file or embeddedCatalog:false to deploy its contents.",
+              scope,
+            );
+          }
+          inputDirectory = staged.absoluteStagedPath;
+          const { exclude: _exclude, ignoreMode: _ignoreMode, ...outputOptions } = options;
+          catalogOptions = outputOptions;
+        }
         const stagingDirectory = catalogedSourceStagingDirectory(sourcePath, options);
         // Remove the staging directory before rewalking and hashing the source,
         // so removed or renamed files cannot survive the new materialization.
@@ -193,12 +234,12 @@ export class Source {
         let asset: Asset;
         try {
           materialized = materializeCatalogedArchive(
-            sourcePath,
+            inputDirectory,
             stagingDirectory,
-            options,
+            catalogOptions,
             scope.node.tryGetContext(ASSET_HASH_SALT_CONTEXT_KEY),
           );
-          asset = new Asset(scope, `CatalogedAsset${nextCatalogedAssetId(scope)}`, {
+          asset = new Asset(scope, `CatalogedAsset${assetId}`, {
             path: materialized.archivePath,
             assetHash: options?.assetHash ?? materialized.assetIdentity,
             assetHashType: AssetHashType.CUSTOM,
@@ -367,10 +408,13 @@ interface MaterializedArchive {
 
 function validateCatalogedOptions(scope: Construct, options?: CatalogedOptions): void {
   const runtimeOptions = options as AssetOptions | undefined;
-  if (runtimeOptions?.bundling) {
+  if (
+    runtimeOptions?.bundling?.outputType === BundlingOutput.ARCHIVED ||
+    runtimeOptions?.bundling?.outputType === BundlingOutput.SINGLE_FILE
+  ) {
     throw new ValidationError(
       "ShinBucketDeploymentCatalogedSourceBundling",
-      "Cataloged Source.asset does not support bundling; pass embeddedCatalog:false to use CDK bundling.",
+      "Cataloged Source.asset bundling requires directory output. Use embeddedCatalog:false for archived or single-file output.",
       scope,
     );
   }
