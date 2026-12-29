@@ -467,6 +467,47 @@ describe("cleanup verifier", () => {
     ]);
   });
 
+  it("requires exact multipart ETag, shin-content-md5 metadata, and digest for multipart-archive", async () => {
+    const api = new FakeVerificationApi();
+    const size = 34 * 1024 * 1024;
+    const payload = Buffer.allocUnsafe(size);
+    let state = 0x3456789a;
+    for (let index = 0; index < payload.length; index++) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      payload[index] = state >>> 24;
+    }
+    const key = "multipart-archive/assets/multipart.bin";
+    api.putObject(
+      "destination",
+      "multipart-archive/index.html",
+      "<!doctype html><title>multipart archive verification</title>\n",
+    );
+    api.putObject("destination", key, payload, {
+      contentLength: size,
+      etag: "bd693599271d1cd985cadc5bba14d82c-5",
+      shinContentMd5: "6f12287272f28f0f907db14c515ab754",
+      serverSideEncryption: "AES256",
+    });
+    const outputs = outputsFile({
+      BucketName: "destination",
+      MultipartObjectKey: key,
+    });
+
+    await expect(
+      verifyScenarioState(STACK_NAME, "multipart-archive", outputs, api),
+    ).resolves.toBeUndefined();
+
+    api.putObject("destination", key, payload, {
+      contentLength: size,
+      etag: "6f12287272f28f0f907db14c515ab754",
+      shinContentMd5: "6f12287272f28f0f907db14c515ab754",
+      serverSideEncryption: "AES256",
+    });
+    await expect(
+      verifyScenarioState(STACK_NAME, "multipart-archive", outputs, api),
+    ).rejects.toThrow("unexpected etag");
+  });
+
   it("fails cleanup when a scoped resource still exists", async () => {
     const api = new FakeVerificationApi();
     api.presentBuckets.add("bucket-a");

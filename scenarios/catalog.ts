@@ -95,6 +95,10 @@ export const VERIFY_SCENARIOS = {
     "ShinBucketDeploymentReplacementSafetyDemo",
   ),
   "large-archive": scenario("scale/large-archive-app.js", "ShinBucketDeploymentLargeArchiveDemo"),
+  "multipart-archive": scenario(
+    "scale/multipart-archive-app.js",
+    "ShinBucketDeploymentMultipartArchiveDemo",
+  ),
   "handler-isolation": scenario(
     "security/handler-isolation-app.js",
     "ShinBucketDeploymentHandlerIsolationDemo",
@@ -157,6 +161,7 @@ export const VERIFY_GROUPS = {
   ],
   "replacement-safety": ["replacement-safety-initial", "replacement-safety-updated"],
   "large-archive": ["large-archive"],
+  "multipart-archive": ["multipart-archive"],
   "handler-isolation": ["handler-isolation"],
   "cloudfront-sync": ["cloudfront-sync-initial", "cloudfront-sync-updated"],
   "cloudfront-async": ["cloudfront-async-initial", "cloudfront-async-updated"],

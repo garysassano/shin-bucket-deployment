@@ -20,6 +20,7 @@ on:
           - simple
           - marker-replacement
           - large-archive
+          - multipart-archive
           - replacement-safety
 
 permissions:
