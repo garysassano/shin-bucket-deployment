@@ -1,3 +1,10 @@
+import { CfnFunction } from "aws-cdk-lib/aws-lambda";
+import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs";
+import { Bucket } from "aws-cdk-lib/aws-s3";
+import {
+  BucketDeployment as AwsBucketDeployment,
+  Source as AwsSource,
+} from "aws-cdk-lib/aws-s3-deployment";
 import {
   App,
   CfnOutput,
@@ -6,15 +13,7 @@ import {
   RemovalPolicy,
   Stack,
   type StackProps,
-  Tags,
-} from "aws-cdk-lib";
-import { CfnFunction } from "aws-cdk-lib/aws-lambda";
-import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs";
-import { Bucket } from "aws-cdk-lib/aws-s3";
-import {
-  BucketDeployment as AwsBucketDeployment,
-  Source as AwsSource,
-} from "aws-cdk-lib/aws-s3-deployment";
+} from "aws-cdk-lib/core";
 import type { Construct } from "constructs";
 import { FailureDiagnostics, ShinBucketDeployment, Source as ShinSource } from "../../src";
 import { ensureBenchmarkAssets } from "../src/assets";
@@ -51,8 +50,8 @@ class BenchmarkAssetsShinBucketDeploymentStack extends Stack {
       throw new Error("Benchmark stack ownership tags are required.");
     }
     if (runOwner && sampleOwner) {
-      Tags.of(this).add("ShinBenchmarkRun", runOwner);
-      Tags.of(this).add("ShinBenchmarkSample", sampleOwner);
+      this.tags.setTag("ShinBenchmarkRun", runOwner);
+      this.tags.setTag("ShinBenchmarkSample", sampleOwner);
     }
     const deleteCurrentObjectsOnDelete = parseOptionalBooleanEnv(
       "SHIN_BENCH_DELETE_CURRENT_OBJECTS_ON_DELETE",

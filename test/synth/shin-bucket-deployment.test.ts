@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { App, Aspects, CfnParameter, Duration, Stack } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 import { AllowedMethods, Distribution, ViewerProtocolPolicy } from "aws-cdk-lib/aws-cloudfront";
 import { S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
@@ -17,8 +16,11 @@ import {
   CfnBucket,
   ObjectLockRetention,
 } from "aws-cdk-lib/aws-s3";
+import { App, Aspects, CfnParameter, Duration, Stack } from "aws-cdk-lib/core";
+import { CURRENTLY_RECOMMENDED_FLAGS } from "aws-cdk-lib/cx-api";
 import type { IConstruct } from "constructs";
 import { expect, test } from "vitest";
+import { createScenarioApp } from "../../scenarios/apps/scenario-app";
 import {
   DEFAULT_MAX_COMPRESSION_RATIO,
   DEFAULT_MAX_UNCOMPRESSED_ENTRY_BYTES,
@@ -1786,4 +1788,102 @@ test("grants cloudfront:GetInvalidation when waiting is the default", () => {
   const rendered = JSON.stringify(Template.fromStack(stack).toJSON());
   expect(rendered).toContain("cloudfront:GetInvalidation");
   expect(rendered).toContain("cloudfront:CreateInvalidation");
+});
+
+test("cdk.json enables every currently recommended AWS CDK feature flag", () => {
+  const cdkJson = JSON.parse(readFileSync(join(process.cwd(), "cdk.json"), "utf8")) as {
+    context?: Record<string, unknown>;
+  };
+  expect(cdkJson.context).toEqual(CURRENTLY_RECOMMENDED_FLAGS);
+});
+
+test("synthesizes cleanly with all currently recommended AWS CDK feature flags enabled", () => {
+  const outdir = mkdtempSync(join(tmpdir(), "shin-recommended-flags-"));
+  try {
+    const app = new App({
+      outdir,
+      context: { ...CURRENTLY_RECOMMENDED_FLAGS },
+    });
+    const stack = new Stack(app, "RecommendedFlagsStack");
+    const destinationBucket = new Bucket(stack, "Dest");
+    const previousBucket = new Bucket(stack, "PreviousDest");
+    const distribution = new Distribution(stack, "Distribution", {
+      defaultBehavior: {
+        origin: S3BucketOrigin.withOriginAccessControl(destinationBucket),
+        allowedMethods: AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
+        viewerProtocolPolicy: ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+      },
+    });
+    new ShinBucketDeployment(stack, "Deploy", {
+      sources: [
+        Source.asset("test/fixtures/my-website"),
+        Source.jsonData("runtime/config.json", {
+          bucket: destinationBucket.bucketName,
+        }),
+      ],
+      destination: { bucket: destinationBucket, keyPrefix: "site" },
+      cloudfrontInvalidation: { distribution, paths: ["/site/*"] },
+      destinationLifecycle: {
+        onChange: { deletePreviousObjects: true, previousBucket },
+        onDelete: { deleteCurrentObjects: true },
+      },
+      providerLambda: { localBuild: testLocalProviderBuild() },
+    });
+
+    // `app.synth()` runs CloudFormation Validate as errors when
+    // `@aws-cdk/core:validateAgainstDefaultRules` is enabled.
+    const assembly = app.synth();
+    const template = assembly.getStackByName(stack.stackName).template as {
+      Resources: Record<
+        string,
+        { Type: string; DependsOn?: string | string[]; Properties?: unknown }
+      >;
+    };
+
+    const customResource = Object.entries(template.Resources).find(
+      ([, resource]) => resource.Type === "AWS::CloudFormation::CustomResource",
+    )?.[0];
+    expect(customResource).toBeDefined();
+
+    // `@aws-cdk/aws-lambda:useCdkManagedLogGroup` provisions a CDK-managed LogGroup.
+    const logGroups = Object.values(template.Resources).filter(
+      (resource) => resource.Type === "AWS::Logs::LogGroup",
+    );
+    expect(logGroups).toHaveLength(1);
+
+    // Every IAM policy must precede the custom resource under minimized policies too.
+    const policyEntries = Object.entries(template.Resources).filter(
+      ([, resource]) => resource.Type === "AWS::IAM::Policy",
+    );
+    expect(policyEntries.length).toBeGreaterThan(0);
+    const dependencies = transitiveDependencies(template.Resources, customResource as string);
+    for (const [policyId] of policyEntries) {
+      expect(dependencies).toContain(policyId);
+    }
+  } finally {
+    rmSync(outdir, { recursive: true, force: true });
+  }
+});
+
+test("verification providers delete managed logs and cannot recreate them after teardown", () => {
+  const app = createScenarioApp({ context: { ...CURRENTLY_RECOMMENDED_FLAGS } });
+  const stack = new Stack(app, "EphemeralLogs");
+  new ShinBucketDeployment(stack, "Deploy", {
+    sources: [Source.data("index.html", "ok")],
+    destination: { bucket: new Bucket(stack, "Dest") },
+  });
+  const template = Template.fromStack(stack);
+  template.hasResource("AWS::Logs::LogGroup", {
+    DeletionPolicy: "Delete",
+    UpdateReplacePolicy: "Delete",
+  });
+  template.hasResourceProperties("AWS::IAM::Role", {
+    Policies: Match.arrayWith([
+      Match.objectLike({
+        PolicyDocument: Match.objectLike({
+          Statement: [Match.objectLike({ Action: "logs:CreateLogGroup", Effect: "Deny" })],
+        }),
+      }),
+    ]),
+  });
 });

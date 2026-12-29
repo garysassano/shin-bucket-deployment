@@ -25,6 +25,7 @@ import {
   type BenchmarkImplementation,
   type BenchmarkRunRecord,
   type BenchmarkSampleRecord,
+  UPSTREAM_RUNTIME,
   benchmarkRunKey,
   benchmarkSampleRecordErrors,
 } from "./model";
@@ -1073,7 +1074,7 @@ export function assertProviderRuntimeMetadata(args: {
     }
   } else if (
     metadata.architecture !== "arm64" ||
-    metadata.runtime !== "python3.13" ||
+    metadata.runtime !== UPSTREAM_RUNTIME ||
     metadata.handler !== "index.handler"
   ) {
     throw new Error("Deployed upstream provider runtime metadata is unexpected.");

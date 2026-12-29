@@ -1,4 +1,3 @@
-import { App, Aws, CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
 import {
   AllowedMethods,
   CachePolicy,
@@ -7,7 +6,17 @@ import {
 } from "aws-cdk-lib/aws-cloudfront";
 import { S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
 import { Bucket } from "aws-cdk-lib/aws-s3";
+import {
+  type App,
+  Aws,
+  CfnOutput,
+  Duration,
+  RemovalPolicy,
+  Stack,
+  type StackProps,
+} from "aws-cdk-lib/core";
 import { ShinBucketDeployment, Source } from "../../../src";
+import { createScenarioApp } from "../scenario-app";
 import { grantVerifierRead } from "../verification-access";
 
 class CloudFrontAsyncShinBucketDeploymentStack extends Stack {
@@ -96,7 +105,7 @@ class CloudFrontAsyncShinBucketDeploymentStack extends Stack {
   }
 }
 
-const app = new App();
+const app = createScenarioApp();
 const env =
   process.env.CDK_DEFAULT_ACCOUNT && process.env.CDK_DEFAULT_REGION
     ? {

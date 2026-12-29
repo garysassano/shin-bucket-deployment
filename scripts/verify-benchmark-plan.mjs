@@ -3,6 +3,7 @@ import {
   benchmarkConfigurationSha256,
   parseBenchmarkRunOptions,
 } from "../dist/benchmarks/src/config.js";
+import { UPSTREAM_RUNTIME } from "../dist/benchmarks/src/model.js";
 import { createBenchmarkPlan } from "../dist/benchmarks/src/plan.js";
 import { validateCompleteCanonicalRun } from "../dist/benchmarks/src/validation.js";
 
@@ -94,7 +95,7 @@ function canonicalRunRecord(options, implementation) {
           provider: {
             packageVersion: "1.0.0",
             architecture: "arm64",
-            runtime: "python3.13",
+            runtime: UPSTREAM_RUNTIME,
             handler: "index.handler",
             codeSha256: Buffer.from(archiveSha256, "hex").toString("base64"),
           },

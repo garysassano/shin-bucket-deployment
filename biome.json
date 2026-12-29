@@ -21,6 +21,7 @@
       "benchmarks/**/*.ts",
       "scripts/**/*.mjs",
       "biome.json",
+      "cdk.json",
       "tsconfig*.json",
       "benchmarks/configs/**/*.json",
       "benchmarks/schemas/**/*.json",

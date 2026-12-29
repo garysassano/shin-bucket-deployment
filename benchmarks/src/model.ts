@@ -3,6 +3,9 @@ import { dirname, join } from "node:path";
 
 import { type ProviderSummary, isObject, providerSummaryErrors } from "./provider-summary";
 
+// Runtime synthesized by the pinned CDK with modernResource enabled.
+export const UPSTREAM_RUNTIME = "nodejs24.x";
+
 export const BENCHMARK_IMPLEMENTATIONS = ["shin", "aws"] as const;
 export type BenchmarkImplementation = (typeof BENCHMARK_IMPLEMENTATIONS)[number];
 
@@ -533,8 +536,9 @@ export function benchmarkRunRecordErrors(run: BenchmarkRunRecord): string[] {
       if (provider.architecture !== "arm64" && provider.architecture !== "x86_64") {
         errors.push(`${label}: invalid AWS provider.architecture`);
       }
-      if (provider.runtime !== "python3.13") {
-        errors.push(`${label}: AWS provider.runtime must be python3.13`);
+      // Preserve the published Python baseline while requiring the current runtime for new runs.
+      if (provider.runtime !== "python3.13" && provider.runtime !== UPSTREAM_RUNTIME) {
+        errors.push(`${label}: invalid AWS provider.runtime`);
       }
       if (provider.handler !== "index.handler") {
         errors.push(`${label}: AWS provider.handler must be index.handler`);

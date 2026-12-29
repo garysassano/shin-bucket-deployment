@@ -1,20 +1,9 @@
-import { type App, Stack } from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
+import { Stack } from "aws-cdk-lib/core";
 import { expect, test, vi } from "vitest";
+import { createScenarioApp } from "../../scenarios/apps/scenario-app";
 
-const captured = vi.hoisted(() => ({ apps: [] as App[] }));
-vi.mock("aws-cdk-lib", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("aws-cdk-lib")>();
-  return {
-    ...actual,
-    App: class extends actual.App {
-      constructor(...args: ConstructorParameters<typeof App>) {
-        super(...args);
-        captured.apps.push(this);
-      }
-    },
-  };
-});
+vi.mock("../../scenarios/apps/scenario-app", { spy: true });
 
 test.each([
   ["filters", () => import("../../scenarios/apps/content/filters-app.js")],
@@ -27,8 +16,10 @@ test.each([
     () => import("../../scenarios/apps/updates/stale-object-cleanup-updated-app.js"),
   ],
 ])("%s uses Shin to delete exact listing keys before the bucket", async (_name, load) => {
+  const create = vi.mocked(createScenarioApp).mockClear();
   await load();
-  const app = captured.apps.at(-1);
+  expect(create).toHaveBeenCalledOnce();
+  const app = create.mock.results[0]?.value;
   if (!app) throw new Error("Scenario did not create an app");
   const stack = app.node.children.find(Stack.isStack);
   if (!stack) throw new Error("Scenario did not create a stack");

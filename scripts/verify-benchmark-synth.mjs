@@ -1,5 +1,6 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { UPSTREAM_RUNTIME } from "../dist/benchmarks/src/model.js";
 
 const root = join(process.cwd(), ".benchmark-assets", "cdk.out", "benchmark");
 const templates = files(root).filter((path) => path.endsWith(".template.json"));
@@ -34,7 +35,7 @@ for (const path of templates) {
   if (!handlerId.includes(expectedLogicalPrefix)) {
     throw new Error(`Benchmark provider logical ID is unexpected in ${path}.`);
   }
-  const expectedRuntime = implementation === "aws" ? "python3.13" : "provided.al2023";
+  const expectedRuntime = implementation === "aws" ? UPSTREAM_RUNTIME : "provided.al2023";
   const expectedHandler = implementation === "aws" ? "index.handler" : "bootstrap";
   if (
     handler.Properties?.MemorySize !== 1024 ||
@@ -53,11 +54,13 @@ for (const path of templates) {
   ) {
     throw new Error(`Benchmark provider detailed diagnostics contract is invalid in ${path}.`);
   }
-  if (
-    implementation === "shin" &&
-    JSON.stringify(handler.Properties?.Architectures) !== JSON.stringify(["arm64"])
-  ) {
-    throw new Error(`Shin benchmark provider architecture is invalid in ${path}.`);
+  if (implementation === "aws" && handler.Properties?.Layers !== undefined) {
+    throw new Error(
+      `Upstream benchmark provider unexpectedly attached Lambda layers in ${path}; @aws-cdk/aws-s3-deployment:modernResource should be enabled.`,
+    );
+  }
+  if (JSON.stringify(handler.Properties?.Architectures) !== JSON.stringify(["arm64"])) {
+    throw new Error(`Benchmark provider architecture is invalid in ${path}.`);
   }
   if (implementation === "shin") {
     assertProviderAcceptsEveryProperty(customResources[0].Properties ?? {}, path);

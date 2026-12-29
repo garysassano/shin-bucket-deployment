@@ -547,7 +547,7 @@ describe("benchmark methodology", () => {
         metadata: {
           ...base,
           architecture: "arm64",
-          runtime: "python3.13",
+          runtime: "nodejs24.x",
           handler: "index.handler",
           detailedFailureDiagnosticsEnvironment: "true",
         },
@@ -563,6 +563,22 @@ describe("benchmark methodology", () => {
         metadata: {
           ...base,
           architecture: "x86_64",
+          runtime: "nodejs24.x",
+          handler: "index.handler",
+          detailedFailureDiagnosticsEnvironment: undefined,
+        },
+      }),
+    ).toThrow("upstream provider runtime");
+    expect(() =>
+      assertProviderRuntimeMetadata({
+        implementation: "aws",
+        memoryMb: 1024,
+        executionEnvironmentToken: "run:1:cold-create",
+        providerBootstrapArchiveSha256: "a".repeat(64),
+        detailedFailureDiagnostics: true,
+        metadata: {
+          ...base,
+          architecture: "arm64",
           runtime: "python3.13",
           handler: "index.handler",
           detailedFailureDiagnosticsEnvironment: undefined,
@@ -773,6 +789,16 @@ describe("benchmark methodology", () => {
     expect(benchmarkRunRecordErrors(withArchitecture("x86_64"))).toEqual([]);
     expect(benchmarkRunRecordErrors(withArchitecture("sparc")).join("; ")).toContain(
       "invalid AWS provider.architecture",
+    );
+
+    const withRuntime = (runtime: string) => ({
+      ...canonical,
+      provider: { ...(canonical.provider as Record<string, unknown>), runtime },
+    });
+    // Runs recorded with `@aws-cdk/aws-s3-deployment:modernResource` run Node.js.
+    expect(benchmarkRunRecordErrors(withRuntime("nodejs24.x"))).toEqual([]);
+    expect(benchmarkRunRecordErrors(withRuntime("nodejs999.x")).join("; ")).toContain(
+      "invalid AWS provider.runtime",
     );
 
     const versionMismatch = {

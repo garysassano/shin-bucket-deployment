@@ -1,5 +1,6 @@
-import { App, CfnOutput, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
 import { Bucket } from "aws-cdk-lib/aws-s3";
+import { type App, CfnOutput, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib/core";
+import { createScenarioApp } from "../scenario-app";
 import { grantVerifierRead } from "../verification-access";
 
 class DefaultRetentionBucketOnlyStack extends Stack {
@@ -16,7 +17,7 @@ class DefaultRetentionBucketOnlyStack extends Stack {
   }
 }
 
-const app = new App();
+const app = createScenarioApp();
 const env =
   process.env.CDK_DEFAULT_ACCOUNT && process.env.CDK_DEFAULT_REGION
     ? {

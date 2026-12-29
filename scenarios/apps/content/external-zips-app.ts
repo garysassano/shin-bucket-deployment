@@ -1,8 +1,9 @@
-import { App, CfnOutput, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
 import { Bucket } from "aws-cdk-lib/aws-s3";
 import { Asset } from "aws-cdk-lib/aws-s3-assets";
+import { type App, CfnOutput, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib/core";
 import { ShinBucketDeployment, Source } from "../../../src";
 import { decodeExternalZipFixture } from "../external-zip-fixture";
+import { createScenarioApp } from "../scenario-app";
 import { grantVerifierRead } from "../verification-access";
 
 class ExternalZipsShinBucketDeploymentStack extends Stack {
@@ -48,7 +49,7 @@ class ExternalZipsShinBucketDeploymentStack extends Stack {
   }
 }
 
-const app = new App();
+const app = createScenarioApp();
 const env =
   process.env.CDK_DEFAULT_ACCOUNT && process.env.CDK_DEFAULT_REGION
     ? {
