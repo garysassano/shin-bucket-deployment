@@ -140,5 +140,5 @@
   ".verification-assets/cdk.out/verify/stale-object-retention-updated/manifest.json": "The assembly records the recommended flags and updated stack template.",
   ".verification-assets/cdk.out/verify/stale-object-retention-updated/tree.json": "The construct tree reflects the recommended CDK flags.",
   "declaration local-build.d.ts": "Imports core CDK types from `aws-cdk-lib/core` instead of the `aws-cdk-lib` root barrel.",
-  "declaration shin-bucket-deployment.d.ts": "Updates the `providerLambda.logGroup` JSDoc default to reflect `@aws-cdk/aws-lambda:useCdkManagedLogGroup`."
+  "declaration shin-bucket-deployment.d.ts": "Exposes PROPERTY_INJECTION_ID for CDK property injectors and documents the flag-dependent providerLambda.logGroup default."
 }

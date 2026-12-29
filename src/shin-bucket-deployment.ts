@@ -5,8 +5,16 @@ import type { Architecture, Function as LambdaFunction } from "aws-cdk-lib/aws-l
 import type { ILogGroupRef } from "aws-cdk-lib/aws-logs";
 import { Bucket, type IBucket } from "aws-cdk-lib/aws-s3";
 import type { ISource, SourceConfig } from "aws-cdk-lib/aws-s3-deployment";
-import { CustomResource, Lazy, Stack, Tags, Token, Validations } from "aws-cdk-lib/core";
-import { Construct } from "constructs";
+import {
+  CustomResource,
+  Lazy,
+  PropertyInjectors,
+  Stack,
+  Tags,
+  Token,
+  Validations,
+} from "aws-cdk-lib/core";
+import { Construct, type IConstruct } from "constructs";
 import { DEFAULT_MAX_COMPRESSION_RATIO, DEFAULT_MAX_UNCOMPRESSED_ENTRY_BYTES } from "./defaults";
 import {
   destinationVersioningWarnings,
@@ -807,6 +815,16 @@ export interface ShinBucketDeploymentProps {
  * }
  */
 export class ShinBucketDeployment extends Construct {
+  /**
+   * Unique construct identifier for CDK Blueprints (`PropertyInjectors`).
+   *
+   * Register an `IPropertyInjector` whose `constructUniqueId` equals this value
+   * on an `App`, `Stage`, `Stack`, or parent construct to supply default
+   * `ShinBucketDeploymentProps` without wrapping the construct.
+   */
+  public static readonly PROPERTY_INJECTION_ID: string =
+    "shin-bucket-deployment.ShinBucketDeployment";
+
   private readonly cr: CustomResource;
   private readonly destinationBucket: Bucket;
   private readonly sources: SourceConfig[];
@@ -832,7 +850,8 @@ export class ShinBucketDeployment extends Construct {
    */
   public readonly handlerFunction: LambdaFunction;
 
-  constructor(scope: Construct, id: string, props: ShinBucketDeploymentProps) {
+  constructor(scope: Construct, id: string, originalProps: ShinBucketDeploymentProps) {
+    const props = injectDeploymentProps(scope, id, originalProps);
     super(scope, id);
     validateDeploymentProps(this, props);
     const destination = props.destination;
@@ -1148,4 +1167,18 @@ export class ShinBucketDeployment extends Construct {
     }
     this.sources.push(config);
   }
+}
+
+// CDK's propertyInjectable decorator is internal. Use only its public registry.
+function injectDeploymentProps(
+  scope: Construct,
+  id: string,
+  props: ShinBucketDeploymentProps,
+): ShinBucketDeploymentProps {
+  for (let parent: IConstruct | undefined = scope; parent; parent = parent.node.scope) {
+    if (!PropertyInjectors.hasPropertyInjectors(parent)) continue;
+    const injector = PropertyInjectors.of(parent).for(ShinBucketDeployment.PROPERTY_INJECTION_ID);
+    if (injector) return injector.inject(props, { scope, id });
+  }
+  return props;
 }

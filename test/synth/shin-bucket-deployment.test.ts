@@ -16,7 +16,16 @@ import {
   CfnBucket,
   ObjectLockRetention,
 } from "aws-cdk-lib/aws-s3";
-import { App, Aspects, CfnParameter, Duration, Stack } from "aws-cdk-lib/core";
+import {
+  App,
+  Aspects,
+  CfnParameter,
+  Duration,
+  type IPropertyInjector,
+  type InjectionContext,
+  PropertyInjectors,
+  Stack,
+} from "aws-cdk-lib/core";
 import { CURRENTLY_RECOMMENDED_FLAGS } from "aws-cdk-lib/cx-api";
 import type { IConstruct } from "constructs";
 import { expect, test } from "vitest";
@@ -27,7 +36,9 @@ import {
   FailureDiagnostics,
   ProviderSharing,
   ShinBucketDeployment,
+  type ShinBucketDeploymentProps,
   Source,
+  ValidationError,
 } from "../../src";
 import {
   destinationVersioningWarnings,
@@ -1886,4 +1897,80 @@ test("verification providers delete managed logs and cannot recreate them after 
       }),
     ]),
   });
+});
+
+test("supports CDK PropertyInjectors with nearest-scope precedence and validation", () => {
+  class DefaultMemoryInjector implements IPropertyInjector {
+    public readonly constructUniqueId = ShinBucketDeployment.PROPERTY_INJECTION_ID;
+    constructor(
+      private readonly memorySize: number,
+      private readonly maxConcurrency: number,
+    ) {}
+    public inject(
+      originalProps: ShinBucketDeploymentProps,
+      context: InjectionContext,
+    ): ShinBucketDeploymentProps {
+      expect(context.id).toBe("Deploy");
+      expect(context.scope.node.tryFindChild(context.id)).toBeUndefined();
+      return {
+        ...originalProps,
+        providerLambda: {
+          memorySize: this.memorySize,
+          sharing: ProviderSharing.DEPLOYMENT,
+          ...originalProps.providerLambda,
+        },
+        transfer: {
+          maxConcurrency: this.maxConcurrency,
+          ...originalProps.transfer,
+        },
+      };
+    }
+  }
+
+  const app = new App();
+  PropertyInjectors.of(app).add(new DefaultMemoryInjector(1024, 16));
+
+  const appDefaultStack = new Stack(app, "AppDefaultStack");
+  PropertyInjectors.of(appDefaultStack).add({
+    constructUniqueId: "different",
+    inject: (props) => props,
+  });
+  new ShinBucketDeployment(appDefaultStack, "Deploy", {
+    sources: [Source.data("index.html", "ok")],
+    destination: { bucket: new Bucket(appDefaultStack, "Bucket") },
+  });
+
+  const stackOverrideStack = new Stack(app, "StackOverrideStack");
+  PropertyInjectors.of(stackOverrideStack).add(new DefaultMemoryInjector(3072, 48));
+  new ShinBucketDeployment(stackOverrideStack, "Deploy", {
+    sources: [Source.data("index.html", "ok")],
+    destination: { bucket: new Bucket(stackOverrideStack, "Bucket") },
+  });
+
+  Template.fromStack(appDefaultStack).hasResourceProperties("AWS::Lambda::Function", {
+    MemorySize: 1024,
+  });
+  expect(customResourceProperties(appDefaultStack).Transfer).toMatchObject({ MaxConcurrency: 16 });
+  Template.fromStack(stackOverrideStack).hasResourceProperties("AWS::Lambda::Function", {
+    MemorySize: 3072,
+  });
+  expect(customResourceProperties(stackOverrideStack).Transfer).toMatchObject({
+    MaxConcurrency: 48,
+  });
+
+  const invalidStack = new Stack(new App(), "InvalidInjectedStack");
+  PropertyInjectors.of(invalidStack).add({
+    constructUniqueId: ShinBucketDeployment.PROPERTY_INJECTION_ID,
+    inject: (originalProps: ShinBucketDeploymentProps) => ({
+      ...originalProps,
+      providerLambda: { ...originalProps.providerLambda, memorySize: 64 },
+    }),
+  });
+  expect(
+    () =>
+      new ShinBucketDeployment(invalidStack, "Deploy", {
+        sources: [Source.data("index.html", "ok")],
+        destination: { bucket: new Bucket(invalidStack, "Bucket") },
+      }),
+  ).toThrow(ValidationError);
 });
