@@ -1776,6 +1776,125 @@ async fn run_multipart(
 
 const LARGE_ENTRY_SIZE: usize = 32 * 1024 * 1024;
 
+#[tokio::test(start_paused = true)]
+async fn multipart_control_requests_retry_throttles_and_reconcile_a_lost_completion() {
+    let create = AtomicUsize::new(0);
+    let complete = AtomicUsize::new(0);
+    let (result, requests, stats) = run_multipart(
+        LARGE_ENTRY_SIZE,
+        None,
+        "AES256",
+        None,
+        move |request, etag| {
+            let response = match request.method() {
+                "POST" if request.uri().ends_with("?uploads=") => {
+                    if create.fetch_add(1, std::sync::atomic::Ordering::Relaxed) != 0 {
+                        return None;
+                    }
+                    Response::builder()
+                        .status(503)
+                        .body(HttpBody::from("<Error><Code>SlowDown</Code></Error>"))
+                }
+                "POST" if complete.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 => {
+                    Response::builder()
+                        .status(200)
+                        .body(HttpBody::from("<Error><Code>InternalError</Code></Error>"))
+                }
+                "POST" => Response::builder()
+                    .status(404)
+                    .body(HttpBody::from("<Error><Code>NoSuchUpload</Code></Error>")),
+                "HEAD" => Response::builder()
+                    .status(200)
+                    .header("etag", etag)
+                    .header("content-length", LARGE_ENTRY_SIZE)
+                    .body(HttpBody::empty()),
+                _ => return None,
+            };
+            Some(response.unwrap())
+        },
+    )
+    .await;
+    result.unwrap();
+    let posts: Vec<_> = requests.iter().filter(|r| r.method() == "POST").collect();
+    assert_eq!(posts.len(), 4);
+    assert_eq!(posts[2].body_bytes(), posts[3].body_bytes());
+    assert_eq!(posts[3].headers().get("if-none-match"), Some("*"));
+    let snapshot = stats.snapshot("Update", "SUCCESS", &DeploymentRequest::for_test());
+    assert_eq!(snapshot.counts.uploaded_objects, 1);
+    assert_eq!(snapshot.put_object.retry_attempts, 2);
+    assert_eq!(snapshot.put_object.throttled_attempts, 1);
+    assert!(snapshot.put_object.throttle_cooldown_waits > 0);
+}
+
+#[tokio::test]
+async fn multipart_conflicts_require_matching_size_etag_and_encryption_and_clean_up_the_id() {
+    for (status, size, matches, encryption, success) in [
+        (412, LARGE_ENTRY_SIZE, true, "AES256", true),
+        (409, LARGE_ENTRY_SIZE, false, "AES256", false),
+        (412, LARGE_ENTRY_SIZE - 1, true, "AES256", false),
+        (409, LARGE_ENTRY_SIZE, true, "aws:kms", false),
+    ] {
+        let (result, requests, stats) = run_multipart(
+            LARGE_ENTRY_SIZE,
+            None,
+            "AES256",
+            None,
+            move |request, etag| match request.method() {
+                "POST" if request.uri().contains("uploadId=") => Some(
+                    Response::builder()
+                        .status(status)
+                        .body(HttpBody::empty())
+                        .unwrap(),
+                ),
+                "HEAD" => Some(
+                    Response::builder()
+                        .status(200)
+                        .header("etag", if matches { etag } else { "different" })
+                        .header("content-length", size)
+                        .header("x-amz-server-side-encryption", encryption)
+                        .body(HttpBody::empty())
+                        .unwrap(),
+                ),
+                _ => None,
+            },
+        )
+        .await;
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        assert_eq!(requests.iter().filter(|r| r.method() == "POST").count(), 2);
+        assert_eq!(requests.iter().filter(|r| r.method() == "HEAD").count(), 1);
+        assert_eq!(requests.last().unwrap().method(), "DELETE");
+        let snapshot = stats.snapshot("Update", "SUCCESS", &DeploymentRequest::for_test());
+        assert_eq!(snapshot.counts.conditional_conflicts, 1);
+        assert_eq!(snapshot.counts.uploaded_objects, u64::from(success));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn multipart_deadline_cancels_the_pending_completion_and_aborts_the_known_upload() {
+    let (result, requests, _) =
+        run_multipart(LARGE_ENTRY_SIZE, None, "AES256", None, |request, _| {
+            if request.method() != "POST" || !request.uri().contains("uploadId=") {
+                return None;
+            }
+            let pending = futures_util::stream::pending::<
+                Result<http_body::Frame<bytes::Bytes>, std::io::Error>,
+            >();
+            Some(
+                Response::builder()
+                    .status(200)
+                    .body(HttpBody::from_body(http_body_util::StreamBody::new(
+                        pending,
+                    )))
+                    .unwrap(),
+            )
+        })
+        .await;
+    assert!(result.unwrap_err().to_string().contains("work deadline"));
+    let aborts: Vec<_> = requests.iter().filter(|r| r.method() == "DELETE").collect();
+    assert_eq!(aborts.len(), 1);
+    assert!(aborts[0].uri().ends_with("large.bin?uploadId=upload"));
+}
+
 #[tokio::test]
 async fn multipart_catalog_head_skips_exactly_once() {
     let md5 = md5_hex(&vec![0; LARGE_ENTRY_SIZE]);

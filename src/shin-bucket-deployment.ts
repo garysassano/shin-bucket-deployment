@@ -43,8 +43,9 @@ const CUSTOM_RESOURCE_OWNER_TAG = "aws-cdk:cr-owned";
 
 export interface ShinBucketDeploymentDestinationWriteRetryTuning {
   /**
-   * Maximum provider-owned destination write attempts per object.
-   * Applies to both `PutObject` and `CopyObject`.
+   * Maximum provider-owned attempts per destination write request.
+   * Applies separately to `PutObject`, `CopyObject`, `CreateMultipartUpload`,
+   * each `UploadPart` and `CompleteMultipartUpload`.
    * Must be in the inclusive range 1..10.
    *
    * Increase it when the destination recovers slowly from transient
@@ -195,7 +196,7 @@ export interface ShinBucketDeploymentAdvancedTransferTuning {
   readonly sourceWindowMemoryBudgetMiB?: number;
 
   /**
-   * Destination `PutObject` and `CopyObject` retry/backoff tuning.
+   * Retry and backoff settings for destination puts, copies and multipart writes.
    * @default - provider defaults
    */
   readonly destinationWriteRetry?: ShinBucketDeploymentDestinationWriteRetryTuning;

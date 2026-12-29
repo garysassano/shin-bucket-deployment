@@ -97,7 +97,7 @@ impl TransferScheduler {
         }
     }
 
-    pub(super) async fn finish(mut self) -> Result<()> {
+    pub(super) async fn finish(&mut self) -> Result<()> {
         while self.in_flight > 0 {
             self.join_one().await?;
         }
@@ -178,7 +178,7 @@ impl TransferScheduler {
         }
     }
 
-    async fn abort_and_drain(&mut self) -> Result<()> {
+    pub(super) async fn abort_and_drain(&mut self) -> Result<()> {
         self.admission_gate.mark_failed();
         self.tasks.abort_all();
         timeout_at(self.drain_budget.deadline(), async {

@@ -59,6 +59,7 @@ pub(crate) struct GetObjectOutput {
 }
 
 pub(crate) struct HeadObjectOutput {
+    pub(crate) sse_s3_compatible: bool,
     pub(crate) content_length: Option<u64>,
     pub(crate) etag: Option<String>,
     pub(crate) metadata: HashMap<String, String>,
@@ -229,6 +230,8 @@ impl S3Client {
             }
         }
         Ok(HeadObjectOutput {
+            sse_s3_compatible: header_str(response.headers(), &X_AMZ_SERVER_SIDE_ENCRYPTION)
+                .is_none_or(|value| value == "AES256"),
             content_length,
             etag,
             metadata,
@@ -323,10 +326,12 @@ impl S3Client {
             return Err(parse_s3_error_response(response).await);
         }
         let body = collect_response_body(status, response.into_body()).await?;
-        parse_single_xml_element(&body, "UploadId").ok_or_else(|| AwsError::ResponseError {
-            status,
-            message: "CreateMultipartUpload response missing UploadId".to_string(),
-        })
+        parse_single_xml_element(&body, "UploadId")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| AwsError::ResponseError {
+                status,
+                message: "CreateMultipartUpload response missing UploadId".to_string(),
+            })
     }
 
     pub(crate) async fn upload_part(
@@ -437,9 +442,14 @@ impl S3Client {
         if let Some(err) = try_parse_embedded_s3_error(status, &body) {
             return Err(err);
         }
-        let etag = parse_single_xml_element(&body, "ETag");
+        let etag = parse_single_xml_element(&body, "ETag")
+            .filter(|value| !value.trim().trim_matches('"').is_empty())
+            .ok_or_else(|| AwsError::ResponseError {
+                status,
+                message: "CompleteMultipartUpload response missing ETag".into(),
+            })?;
         Ok(PutObjectOutput {
-            etag,
+            etag: Some(etag),
             server_side_encryption: sse,
         })
     }

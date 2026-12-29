@@ -4,7 +4,7 @@ This page records the latest combined AWS correctness baseline and subsequent ta
 
 ## Current Snapshot
 
-The unreleased changes have local coverage only. Synth tests exercise CDK property injection, authenticated local bundle output, skipped bundling and managed log group cleanup in the scenario apps. Rust tests use mock responses to cover S3 endpoint and callback suffixes, XML references, invalidation retries and the count of cataloged multipart skips. These tests do not establish service availability in additional partitions.
+The unreleased changes have local coverage only. Synth tests exercise CDK property injection, authenticated local bundle output, skipped bundling and managed log group cleanup in the scenario apps. Rust tests use mock responses to cover S3 endpoint and callback suffixes, XML references, invalidation retries and multipart recovery. They check that a cancelled completion aborts the known upload ID, a conflicting write needs matching destination evidence, and a multipart metadata hit counts once. These tests do not establish service availability in additional partitions or exercise real S3 races.
 
 The following AWS evidence applies to earlier versions.
 

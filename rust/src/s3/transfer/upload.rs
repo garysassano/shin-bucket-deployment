@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
+use std::mem::DropGuard;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use bytes::{BufMut, Bytes};
 use crc32fast::Hasher as Crc32Hasher;
+use futures_util::stream::{self, StreamExt};
 use md5::{Digest as Md5Digest, Md5};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
@@ -15,7 +17,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::aws::s3::{PutObjectInput, PutObjectOutput, crc32_to_base64, md5_hex_to_base64};
-use crate::aws::{HttpBody, S3Client};
+use crate::aws::{AwsError, HttpBody, S3Client};
 use crate::deadline::TaskDrainBudget;
 use crate::deployment::{DeploymentRequest, PutObjectRetryOptions, SourceArchive};
 use crate::diagnostics::{DeploymentStats, SourceFetchPhase, TransferFetchStats};
@@ -276,6 +278,7 @@ pub(in crate::s3) async fn upload_zip_entries(
     );
     let task_drain_budget = scheduler.task_drain_budget();
     let spool_limit_bytes = comparison_spool_limit_bytes(request.runtime.max_parallel_transfers);
+    let abandoned = Arc::new(AbandonedUploads::default());
     let multipart_limits = MultipartLimits::new(request.runtime.available_memory_mb);
     tracing::info!(
         source_global_budget_bytes = source_budget.limit_bytes(),
@@ -363,7 +366,7 @@ pub(in crate::s3) async fn upload_zip_entries(
                 let uses_multipart =
                     marker_replacements.is_none() && plan.size >= MULTIPART_THRESHOLD_BYTES;
                 let multipart_slot = if uses_multipart {
-                    Some(multipart_limits.queue_entry().await)
+                    Some((multipart_limits.queue_entry().await, Arc::clone(&abandoned)))
                 } else {
                     None
                 };
@@ -376,7 +379,7 @@ pub(in crate::s3) async fn upload_zip_entries(
                         let outcome = async {
                             // Large marker-free entries use deterministic parallel multipart
                             // upload to saturate the NIC across multiple S3 connections.
-                            if let Some(entry_slot) = multipart_slot {
+                            if let Some((entry_slot, abandoned)) = multipart_slot {
                                 let put_started = std::time::Instant::now();
                                 let precondition =
                                     destination_write_precondition(destination_object.as_ref());
@@ -395,6 +398,7 @@ pub(in crate::s3) async fn upload_zip_entries(
                                         diagnostics: Arc::clone(&put_diagnostics),
                                         stats: Arc::clone(&stats),
                                         parts_per_entry,
+                                        abandoned,
                                     },
                                     entry_slot,
                                     &task_store,
@@ -467,7 +471,22 @@ pub(in crate::s3) async fn upload_zip_entries(
             store.cancel(format!("transfer scheduling cancelled: {error}"));
         }
     }
-    let body_drain_result = abort_and_drain_body_tasks(&block_stores, &task_drain_budget).await;
+    // A planning error in a later archive can leave earlier workers running.
+    // Join them before taking the upload IDs queued by their drop guards.
+    let task_drain_result = if transfer_result.is_err() {
+        scheduler.abort_and_drain().await
+    } else {
+        Ok(())
+    };
+    let (bodies, ()) = tokio::join!(
+        abort_and_drain_body_tasks(&block_stores, &task_drain_budget),
+        abandoned.abort(
+            &state.destination_s3,
+            &request.dest_bucket_name,
+            &task_drain_budget
+        )
+    );
+    let body_drain_result = task_drain_result.and(bodies);
     for (archive_index, source) in archive_diagnostics_sources {
         log_source_diagnostics(archive_index, &source, &stats);
     }
@@ -481,8 +500,47 @@ pub(in crate::s3) async fn upload_zip_entries(
     }
 }
 
+/// Only failed or cancelled uploads take the lock. Aborts run in the invocation's
+/// shared drain window, so they cannot delay failure publication or the callback.
+#[derive(Default)]
+struct AbandonedUploads(Mutex<Vec<(String, String)>>);
+
+impl AbandonedUploads {
+    async fn abort(&self, s3: &S3Client, bucket: &str, budget: &TaskDrainBudget) {
+        let uploads = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        if uploads.is_empty() {
+            return;
+        }
+        let aborts = stream::iter(uploads).for_each_concurrent(
+            MULTIPART_PART_CONCURRENCY,
+            |(key, id)| async move {
+                if let Err(error) = s3.abort_multipart_upload(bucket, &key, &id).await
+                    && error.service_code() != Some("NoSuchUpload")
+                {
+                    tracing::warn!(
+                        kind = error.error_kind(),
+                        "could not abort incomplete multipart upload"
+                    );
+                }
+            },
+        );
+        if tokio::time::timeout_at(budget.deadline(), aborts)
+            .await
+            .is_err()
+        {
+            tracing::warn!("multipart cleanup exhausted the task drain budget");
+        }
+    }
+}
+
+enum MultipartCompletion {
+    Completed,
+    Reconciled,
+}
+
 /// Owned handles for the spawned part uploads, which outlive the borrows in `PutContext`.
 struct MultipartShared {
+    abandoned: Arc<AbandonedUploads>,
     retry_coordinator: Arc<RetryCoordinator>,
     diagnostics: Arc<WriteDiagnostics>,
     stats: Arc<DeploymentStats>,
@@ -513,6 +571,7 @@ async fn upload_large_entry_multipart(
             .destination_s3
             .head_object(context.destination_bucket, &plan.destination_key, true)
             .await
+        && head.sse_s3_compatible
         && head.content_length == Some(plan.size)
         && head
             .metadata
@@ -538,23 +597,37 @@ async fn upload_large_entry_multipart(
         None => &[],
     };
 
-    let upload_id = context
-        .destination_s3
-        .create_multipart_upload(
-            context.destination_bucket,
-            &plan.destination_key,
-            resolved_content_type(&plan.destination_key),
-            metadata_slice,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "failed to create multipart upload for {}",
-                sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES)
+    let upload_id = multipart_request(
+        context.retry,
+        context.retry_coordinator,
+        context.diagnostics,
+        context.work_deadline,
+        || {
+            context.destination_s3.create_multipart_upload(
+                context.destination_bucket,
+                &plan.destination_key,
+                resolved_content_type(&plan.destination_key),
+                metadata_slice,
             )
-        })?;
+        },
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "failed to create multipart upload for {}",
+            sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES)
+        )
+    })?;
 
-    let result = drive_multipart_parts_and_complete(
+    let upload_id = DropGuard::new(upload_id, |id| {
+        shared
+            .abandoned
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((plan.destination_key.clone(), id));
+    });
+    let outcome = drive_multipart_parts_and_complete(
         &context,
         &shared,
         store,
@@ -562,19 +635,14 @@ async fn upload_large_entry_multipart(
         &upload_id,
         precondition.as_ref(),
     )
-    .await;
-
-    if result.is_err() {
-        let _ = context
-            .destination_s3
-            .abort_multipart_upload(
-                context.destination_bucket,
-                &plan.destination_key,
-                &upload_id,
-            )
-            .await;
+    .await?;
+    // A matching object may have been committed by a concurrent writer. In
+    // that case our own ID may still be open and must also be cleaned up.
+    if matches!(outcome, MultipartCompletion::Completed) {
+        drop(DropGuard::dismiss(upload_id));
     }
-    result
+    context.stats.add_uploaded_object(plan.size);
+    Ok(())
 }
 
 async fn drive_multipart_parts_and_complete(
@@ -584,7 +652,7 @@ async fn drive_multipart_parts_and_complete(
     plan: &ZipEntryPlan,
     upload_id: &str,
     precondition: Option<&DestinationWritePrecondition>,
-) -> Result<()> {
+) -> Result<MultipartCompletion> {
     let mut reader = zip_entry_reader(
         Arc::clone(store),
         plan.clone(),
@@ -702,24 +770,57 @@ async fn drive_multipart_parts_and_complete(
         Some(DestinationWritePrecondition::IfNoneMatch) => (None, Some("*")),
         None => (None, None),
     };
-    let output = context
-        .destination_s3
-        .complete_multipart_upload(
-            context.destination_bucket,
-            &plan.destination_key,
-            upload_id,
-            &completed_parts,
-            &crc32_to_base64(full_crc32),
-            if_match,
-            if_none_match,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "failed to complete multipart upload for {}",
-                sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES)
+    let checksum = crc32_to_base64(full_crc32);
+    let result = multipart_request(
+        context.retry,
+        context.retry_coordinator,
+        context.diagnostics,
+        context.work_deadline,
+        || {
+            context.destination_s3.complete_multipart_upload(
+                context.destination_bucket,
+                &plan.destination_key,
+                upload_id,
+                &completed_parts,
+                &checksum,
+                if_match,
+                if_none_match,
             )
-        })?;
+        },
+    )
+    .await;
+    let output = match result {
+        Ok(output) => output,
+        Err(error) => {
+            let conflict = is_conditional_write_conflict(&error);
+            if conflict {
+                context.stats.add_conditional_conflict();
+            }
+            // Never replay a 409 against the same upload ID. S3 requires new
+            // parts, which would also require a new destination precondition.
+            if (conflict
+                || error.service_code() == Some("NoSuchUpload")
+                || is_retryable_write_error(&error)
+                || matches!(error, AwsError::ResponseError { status: 200, .. }))
+                && Instant::now() < context.work_deadline
+                && destination_matches(
+                    context,
+                    &plan.destination_key,
+                    total_bytes,
+                    &expected_multipart_etag,
+                )
+                .await
+            {
+                return Ok(MultipartCompletion::Reconciled);
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to complete multipart upload for {}",
+                    sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES)
+                )
+            });
+        }
+    };
 
     if let Some(encryption) = output.server_side_encryption.as_deref()
         && encryption != "AES256"
@@ -730,18 +831,19 @@ async fn drive_multipart_parts_and_complete(
             sanitize_diagnostic(encryption, MAX_DIAGNOSTIC_VALUE_BYTES),
         ));
     }
-    if let Some(actual_etag) = output.etag.as_deref().and_then(normalize_etag)
-        && actual_etag != expected_multipart_etag
-    {
+    let actual_etag = output.etag.as_deref().and_then(normalize_etag);
+    if actual_etag.as_deref() != Some(&expected_multipart_etag) {
         return Err(anyhow!(
             "destination CompleteMultipartUpload for {} returned ETag {} but uploaded parts have deterministic ETag {expected_multipart_etag}; destination objects must use SSE-S3",
             sanitize_diagnostic(&plan.destination_key, MAX_DIAGNOSTIC_VALUE_BYTES),
-            sanitize_diagnostic(&actual_etag, MAX_DIAGNOSTIC_VALUE_BYTES),
+            sanitize_diagnostic(
+                actual_etag.as_deref().unwrap_or("<missing>"),
+                MAX_DIAGNOSTIC_VALUE_BYTES
+            ),
         ));
     }
 
-    context.stats.add_uploaded_object(total_bytes);
-    Ok(())
+    Ok(MultipartCompletion::Completed)
 }
 
 struct PartUpload {
@@ -797,20 +899,13 @@ async fn upload_part_with_retry(
     work_deadline: Instant,
 ) -> Result<CompletedPart> {
     let number = part.part_number;
-    let max_attempts = retry.max_attempts.max(1);
-    for attempt in 1..=max_attempts {
-        if !retry_coordinator
-            .wait_for_throttle_cooldown_before_deadline(diagnostics.as_ref(), work_deadline)
-            .await
-        {
-            return Err(anyhow!(
-                "destination UploadPart throttle cooldown reached deployment work deadline"
-            ));
-        }
-        diagnostics.wire_attempts.fetch_add(1, Ordering::Relaxed);
-        let error = match part
-            .destination_s3
-            .upload_part(
+    let etag = multipart_request(
+        &retry,
+        &retry_coordinator,
+        &diagnostics,
+        work_deadline,
+        || {
+            part.destination_s3.upload_part(
                 &part.bucket,
                 &part.key,
                 &part.upload_id,
@@ -818,37 +913,65 @@ async fn upload_part_with_retry(
                 &part.crc32_base64,
                 part.bytes.clone(),
             )
+        },
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "failed to upload part {number} of {}",
+            sanitize_diagnostic(&part.key, MAX_DIAGNOSTIC_VALUE_BYTES)
+        )
+    })?;
+    Ok(CompletedPart { number, etag })
+}
+
+/// Each multipart operation owns its attempt budget. Parts retain their bytes,
+/// and completion always uses the same part list, checksum and preconditions.
+async fn multipart_request<T, F: Future<Output = Result<T, AwsError>>>(
+    retry: &PutObjectRetryOptions,
+    coordinator: &RetryCoordinator,
+    diagnostics: &WriteDiagnostics,
+    deadline: Instant,
+    mut send: impl FnMut() -> F,
+) -> Result<T, AwsError> {
+    let mut attempt = 1;
+    loop {
+        if !coordinator
+            .wait_for_throttle_cooldown_before_deadline(diagnostics, deadline)
             .await
+            || Instant::now() >= deadline
         {
-            Ok(etag) => return Ok(CompletedPart { number, etag }),
+            return Err(AwsError::TimeoutError(
+                "multipart request reached deployment work deadline".into(),
+            ));
+        }
+        diagnostics.wire_attempts.fetch_add(1, Ordering::Relaxed);
+        let error = match send().await {
+            Ok(value) => return Ok(value),
             Err(error) => error,
         };
-        let throttled = write_error_code(&error)
-            .as_deref()
+        let throttled = error
+            .service_code()
             .is_some_and(crate::util::is_throttle_error_code);
         diagnostics.record_failure(&error, throttled);
-        if !is_retryable_write_error(&error)
-            || attempt == max_attempts
+        if attempt >= retry.max_attempts
+            || !is_retryable_write_error(&error)
+            || is_conditional_write_conflict(&error)
             || !wait_for_write_retry_before_deadline(
-                &retry_coordinator,
-                &diagnostics,
-                &retry,
+                coordinator,
+                diagnostics,
+                retry,
                 attempt,
                 throttled,
-                work_deadline,
+                deadline,
             )
             .await
         {
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to upload part {number} of {}",
-                    sanitize_diagnostic(&part.key, MAX_DIAGNOSTIC_VALUE_BYTES)
-                )
-            });
+            return Err(error);
         }
+        attempt += 1;
         diagnostics.retry_attempts.fetch_add(1, Ordering::Relaxed);
     }
-    Err(anyhow!("UploadPart {number} exhausted retries"))
 }
 
 pub(super) fn catalog_skips_zip_entry(
@@ -1296,6 +1419,21 @@ async fn reconcile_conditional_put(
     let Some(expected_identity) = payload.body_state().etag_md5() else {
         return false;
     };
+    destination_matches(
+        context,
+        destination_key,
+        payload.content_length(),
+        expected_identity,
+    )
+    .await
+}
+
+async fn destination_matches(
+    context: &PutContext<'_>,
+    destination_key: &str,
+    expected_size: u64,
+    expected_identity: &str,
+) -> bool {
     let head = match context
         .destination_s3
         .head_object(context.destination_bucket, destination_key, false)
@@ -1307,21 +1445,21 @@ async fn reconcile_conditional_put(
             tracing::warn!(
                 destination_key,
                 error = %diagnostic,
-                "could not reconcile an ambiguous conditional PutObject result"
+                "could not reconcile an ambiguous destination write"
             );
             return false;
         }
     };
 
-    let size_matches = head.content_length == Some(payload.content_length());
+    let size_matches = head.content_length == Some(expected_size);
     let content_identity_matches =
         head.etag.as_deref().and_then(normalize_etag).as_deref() == Some(expected_identity);
-    if !size_matches || !content_identity_matches {
+    if !head.sse_s3_compatible || !size_matches || !content_identity_matches {
         return false;
     }
     tracing::info!(
         destination_key,
-        "conditional PutObject conflict matched the intended object"
+        "ambiguous write matched the intended object"
     );
     true
 }
