@@ -6,11 +6,32 @@ Runbooks, evidence collection rules, schema guidance, and sanitization rules liv
 
 Provider-summary schema-5 result rows, their generated reports, and their chart live in `archive/` and are not current evidence.
 
-## Upstream comparison for new runs
+## Upstream comparison baseline
 
-The repository enables `@aws-cdk/aws-s3-deployment:modernResource`. With the pinned CDK, the upstream provider now runs on Node.js 24 and arm64 without the AWS CLI layer. The published comparisons below and the README charts measured the earlier Python handler. A comparison against the new handler needs a fresh paired run.
+The repository enables `@aws-cdk/aws-s3-deployment:modernResource`. With `aws-cdk-lib` 2.279.0, the upstream provider runs on Node.js 24 and arm64 without the AWS CLI layer. The `2026-12-29` canonical runs (`352033a2` and `536213a4`), the `multipart-large` run (`5cf32cf8`), and the published README snapshots all measure against this modern Node.js 24 upstream handler. Earlier decision sections below remain historical comparisons against the previous Python handler.
 
-Performance acceptance for the unreleased provider build and multipart recovery changes remains pending comparable Shin and upstream AWS measurements. Local synthesis verifies the comparison configuration only.
+## 0.18.0 provider performance decision
+
+Accept the Rust 1.101.0 / Zig 0.17.1 provider toolchain and crate refresh (`65e8f00`) together with the multipart write retry and cancellation recovery change ([#270](https://github.com/garysassano/shin-bucket-deployment/pull/270), `6d14aa4`). Both canonical runs (`decisionRunId: toolchain-and-multipart-recovery-20261229`) collected 240 validated samples in `eu-central-1` on 2026-12-29 across five parallel repetitions with `FailureDiagnostics.DETAILED`, `aws-cdk-lib` 2.279.0 (`modernResource` `nodejs24.x` arm64 upstream), and verified `destroyed` cleanup.
+
+| Side   | Run UUID                               | Measured commit | Notes                                                                                  |
+| ------ | -------------------------------------- | --------------- | -------------------------------------------------------------------------------------- |
+| BEFORE | `352033a2-7ddd-49d0-9043-194a1944ea60` | `65e8f00`       | Rust 1.101.0 / Zig 0.17.1 toolchain, crate refresh, sovereign endpoints, XML/CF fixes  |
+| AFTER  | `536213a4-268e-4414-ae0d-f7443155e357` | `6d14aa4`       | Adds #270 multipart retry and cancellation recovery (`bootstrap.sha256` `7f8142de...`) |
+
+Between BEFORE (`352033a2`) and AFTER (`536213a4`), Shin is performance-neutral on the canonical single-part matrix: 12 of 24 cells are faster, 10 slower, and two equal, with a median provider-duration change of −0.6% (−11.5% to +7.0%), a median billed-duration change of −0.3% (−11.8% to +7.8%), total allocated GB-seconds moving 107.05 → 106.14 (−0.9%), cold initialization 41.0 → 39.0 ms, and peak-memory median change 0 MiB (−8 to +10 MiB). All 24 full min–max ranges overlap. Eight IQR pairs are disjoint: six faster and two slower (`large-few` 2048 MiB `unchanged-update` 148 → 155 ms, +4.7%; `large-few` 2048 MiB `pruned-update` 371 → 397 ms, +7.0%). Contemporaneous upstream `nodejs24.x` medians moved −33.0% to +7.7% (median −2.7%, total GB-seconds −2.0%) between the same two runs. Across all 120 Shin samples in each run, every object, byte, and catalog counter matches identically (30,800 uploads, 88,440 catalog skips, 3,080 deletes), and every source, write, delete, callback retry/error/throttle, block-refetch, replay, and release-anomaly counter is zero.
+
+Compared with the earlier `0.17.0` canonical run (`448771d6` at `4fbdc6c`, 2026-12-22), upstream's switch from `python3.13` to `modernResource` (`nodejs24.x`) reduced upstream provider medians in 22 of 24 cells (median −40.3%, up to −53.5% on `tiny-many`; total GB-seconds −42.4%). Shin remains 3.66×–46.83× faster than the modern upstream handler across all 24 canonical cells in `536213a4` (median 15.42×; peak memory 20–138 MiB vs 202–286 MiB). Between `448771d6` and `352033a2`, Shin moved by a median of +1.6% across separate-day runs with zero disjoint full ranges.
+
+Because the canonical profiles cap individual files at 12 MiB (below the 32 MiB multipart threshold), a separate five-repetition AWS run (`5cf32cf8-21c9-429b-a9f4-7a8015e66476`, `configs/multipart-large-2048-64.json`, commit `b327ca9`, byte-identical `bootstrap.sha256` `7f8142de...`, 30 samples, cleanup `destroyed`) exercised the `multipart-large` profile (two incompressible 34–38 MiB files plus four small root files, 73.9 MiB total) at 2048 MiB / 64 max concurrency against the same `nodejs24.x` upstream handler:
+
+| Phase              | Shin / AWS provider median | AWS/Shin | Shin / AWS max MiB | Shin counts and wire attempts                                                                 |
+| ------------------ | -------------------------: | -------: | -----------------: | --------------------------------------------------------------------------------------------- |
+| `cold-create`      |          1.021 s / 2.254 s |    2.21× |          150 / 257 | 6 uploaded, 0 skipped, 18 `putObject.wireAttempts` (4 PUTs + 2 × [create + 5 parts + finish]) |
+| `unchanged-update` |          0.189 s / 2.321 s |   12.28× |           20 / 258 | 0 uploaded, 6 skipped (6 catalog skips, confirming each multipart skip counts once), 0 wire   |
+| `changed-update`   |          0.771 s / 2.426 s |    3.15× |          126 / 226 | 2 uploaded (38.2 MiB), 4 skipped (4 catalog skips), 8 wire (1 PUT + [create + 5 parts + end]) |
+
+Every `multipart-large` Shin sample recorded zero GET/PUT retries, errors, throttles, block refetches, or transfer failures. All three `2026-12-29` runs (`352033a2`, `536213a4`, and `5cf32cf8`) are retained in `benchmarks/results.jsonl` and `benchmarks/runs.jsonl`.
 
 ## 0.17.0 provider performance decision
 
@@ -140,7 +161,7 @@ Independent cleanup confirmed all 60 planned stacks reached `DELETE_COMPLETE` an
 <!-- benchmark-ci:start -->
 ## Latest CI benchmark
 
-The latest complete canonical five-repetition run was collected by GitHub Actions on 2026-12-29 from source commit `65e8f00`. It contains five independently collected parallel repetitions of all canonical profiles across all four phases. The sanitized run UUID is `352033a2-7ddd-49d0-9043-194a1944ea60`; raw AWS output remains outside git.
+The latest complete canonical five-repetition run was collected by GitHub Actions on 2026-12-29 from source commit `6d14aa4`. It contains five independently collected parallel repetitions of all canonical profiles across all four phases. The sanitized run UUID is `536213a4-268e-4414-ae0d-f7443155e357`; raw AWS output remains outside git.
 
 | Field                 | Value                                                      |
 | --------------------- | ---------------------------------------------------------- |
@@ -151,30 +172,30 @@ The latest complete canonical five-repetition run was collected by GitHub Action
 
 | Profile     |  MiB | Max concurrency | Phase              |   n | Provider s, Shin / AWS | AWS/Shin | Local wall s, Shin / AWS | Max MiB, Shin / AWS |
 | ----------- | ---: | --------------: | ------------------ | --: | ---------------------: | -------: | -----------------------: | ------------------: |
-| `large-few` | 1024 |              32 | `cold-create`      |   5 |          1.227 / 7.245 |   5.905x |          67.536 / 71.847 |           107 / 275 |
-| `large-few` | 1024 |              32 | `unchanged-update` |   5 |          0.198 / 7.304 |  36.889x |          30.933 / 40.265 |            21 / 265 |
-| `large-few` | 1024 |              32 | `changed-update`   |   5 |          0.387 / 8.226 |  21.256x |           34.93 / 40.189 |            25 / 275 |
-| `large-few` | 1024 |              32 | `pruned-update`    |   5 |           0.425 / 6.58 |  15.482x |            34.597 / 40.7 |            26 / 250 |
-| `large-few` | 2048 |              64 | `cold-create`      |   5 |           1.028 / 4.06 |   3.949x |          67.876 / 69.348 |           128 / 287 |
-| `large-few` | 2048 |              64 | `unchanged-update` |   5 |          0.148 / 3.442 |  23.257x |          31.316 / 34.671 |            19 / 288 |
-| `large-few` | 2048 |              64 | `changed-update`   |   5 |          0.325 / 3.993 |  12.286x |          34.545 / 39.044 |            25 / 284 |
-| `large-few` | 2048 |              64 | `pruned-update`    |   5 |          0.371 / 3.161 |    8.52x |          34.978 / 39.316 |            27 / 269 |
-| `mixed`     | 1024 |              32 | `cold-create`      |   5 |           0.893 / 6.03 |   6.753x |          66.122 / 71.124 |            75 / 200 |
-| `mixed`     | 1024 |              32 | `unchanged-update` |   5 |           0.201 / 6.12 |  30.448x |          29.435 / 34.757 |            20 / 206 |
-| `mixed`     | 1024 |              32 | `changed-update`   |   5 |           0.35 / 6.458 |  18.451x |          34.286 / 38.841 |            21 / 206 |
-| `mixed`     | 1024 |              32 | `pruned-update`    |   5 |           0.407 / 6.32 |  15.528x |          33.945 / 38.874 |            23 / 205 |
-| `mixed`     | 2048 |              64 | `cold-create`      |   5 |           0.73 / 2.813 |   3.853x |          65.849 / 65.273 |            71 / 213 |
-| `mixed`     | 2048 |              64 | `unchanged-update` |   5 |          0.167 / 2.967 |  17.766x |          30.238 / 34.763 |            20 / 210 |
-| `mixed`     | 2048 |              64 | `changed-update`   |   5 |          0.315 / 3.132 |   9.943x |           34.14 / 38.255 |            22 / 214 |
-| `mixed`     | 2048 |              64 | `pruned-update`    |   5 |          0.351 / 3.553 |  10.123x |          34.298 / 38.677 |            23 / 204 |
-| `tiny-many` | 1024 |              32 | `cold-create`      |   5 |         2.425 / 13.296 |   5.483x |          64.598 / 75.944 |            28 / 202 |
-| `tiny-many` | 1024 |              32 | `unchanged-update` |   5 |          0.31 / 14.468 |  46.671x |          29.881 / 43.216 |            23 / 210 |
-| `tiny-many` | 1024 |              32 | `changed-update`   |   5 |         0.448 / 14.262 |  31.835x |           34.03 / 48.448 |            23 / 210 |
-| `tiny-many` | 1024 |              32 | `pruned-update`    |   5 |         0.551 / 13.783 |  25.015x |          33.958 / 48.672 |            24 / 213 |
-| `tiny-many` | 2048 |              64 | `cold-create`      |   5 |          1.342 / 7.129 |   5.312x |          64.599 / 69.318 |            28 / 269 |
-| `tiny-many` | 2048 |              64 | `unchanged-update` |   5 |          0.251 / 7.761 |   30.92x |          28.647 / 39.622 |            23 / 265 |
-| `tiny-many` | 2048 |              64 | `changed-update`   |   5 |          0.388 / 7.206 |  18.572x |          33.379 / 43.431 |            23 / 264 |
-| `tiny-many` | 2048 |              64 | `pruned-update`    |   5 |          0.483 / 7.488 |  15.503x |          33.785 / 43.573 |            24 / 266 |
+| `large-few` | 1024 |              32 | `cold-create`      |   5 |          1.293 / 7.138 |    5.52x |          66.373 / 71.154 |           103 / 286 |
+| `large-few` | 1024 |              32 | `unchanged-update` |   5 |          0.185 / 7.107 |  38.416x |          29.069 / 37.277 |            20 / 286 |
+| `large-few` | 1024 |              32 | `changed-update`   |   5 |          0.408 / 7.178 |  17.593x |          35.543 / 39.915 |            24 / 262 |
+| `large-few` | 1024 |              32 | `pruned-update`    |   5 |          0.425 / 6.624 |  15.586x |          34.557 / 39.334 |            25 / 253 |
+| `large-few` | 2048 |              64 | `cold-create`      |   5 |          0.996 / 3.648 |   3.663x |           65.654 / 64.13 |           138 / 276 |
+| `large-few` | 2048 |              64 | `unchanged-update` |   5 |          0.155 / 3.517 |   22.69x |           30.266 / 32.94 |            20 / 285 |
+| `large-few` | 2048 |              64 | `changed-update`   |   5 |          0.344 / 3.777 |   10.98x |          35.501 / 38.617 |            26 / 282 |
+| `large-few` | 2048 |              64 | `pruned-update`    |   5 |          0.397 / 3.361 |   8.466x |           34.41 / 38.533 |            24 / 250 |
+| `mixed`     | 1024 |              32 | `cold-create`      |   5 |           0.86 / 5.936 |   6.902x |          65.361 / 70.462 |            67 / 202 |
+| `mixed`     | 1024 |              32 | `unchanged-update` |   5 |           0.19 / 4.668 |  24.568x |          28.487 / 35.518 |            22 / 203 |
+| `mixed`     | 1024 |              32 | `changed-update`   |   5 |           0.334 / 6.19 |  18.533x |          33.462 / 37.759 |            21 / 205 |
+| `mixed`     | 1024 |              32 | `pruned-update`    |   5 |          0.419 / 6.393 |  15.258x |          33.473 / 37.982 |            23 / 203 |
+| `mixed`     | 2048 |              64 | `cold-create`      |   5 |          0.646 / 2.841 |   4.398x |          64.225 / 65.394 |            72 / 208 |
+| `mixed`     | 2048 |              64 | `unchanged-update` |   5 |          0.165 / 1.989 |  12.055x |          30.862 / 29.282 |            20 / 217 |
+| `mixed`     | 2048 |              64 | `changed-update`   |   5 |          0.284 / 2.645 |   9.313x |          33.514 / 34.498 |            22 / 216 |
+| `mixed`     | 2048 |              64 | `pruned-update`    |   5 |          0.351 / 3.367 |   9.593x |           32.83 / 38.255 |            23 / 205 |
+| `tiny-many` | 1024 |              32 | `cold-create`      |   5 |         2.438 / 14.322 |   5.874x |          64.193 / 78.256 |            26 / 207 |
+| `tiny-many` | 1024 |              32 | `unchanged-update` |   5 |         0.304 / 14.236 |  46.829x |          28.126 / 44.539 |            25 / 209 |
+| `tiny-many` | 1024 |              32 | `changed-update`   |   5 |         0.412 / 13.217 |   32.08x |          32.656 / 47.841 |            23 / 212 |
+| `tiny-many` | 1024 |              32 | `pruned-update`    |   5 |          0.572 / 13.42 |  23.462x |           33.01 / 50.787 |            24 / 204 |
+| `tiny-many` | 2048 |              64 | `cold-create`      |   5 |          1.345 / 7.275 |   5.409x |          63.648 / 68.997 |            28 / 265 |
+| `tiny-many` | 2048 |              64 | `unchanged-update` |   5 |          0.258 / 7.467 |  28.942x |          27.948 / 37.392 |            23 / 272 |
+| `tiny-many` | 2048 |              64 | `changed-update`   |   5 |          0.374 / 6.812 |  18.214x |           33.915 / 38.68 |            24 / 266 |
+| `tiny-many` | 2048 |              64 | `pruned-update`    |   5 |          0.467 / 7.803 |  16.709x |          33.474 / 39.481 |            25 / 263 |
 
 The [complete generated report](../benchmarks/ci-report.md) includes quartiles, end-to-end timings, and per-phase deltas. [Provider telemetry](../benchmarks/ci-telemetry.md) contains the sanitized Shin diagnostic tables.
 

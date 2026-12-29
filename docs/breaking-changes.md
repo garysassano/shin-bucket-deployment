@@ -4,11 +4,19 @@ This file holds authored release notes for `ShinBucketDeployment` changes that b
 
 ## Unreleased
 
-### Provider build toolchain and dependencies updated
+## 0.18.0
 
-Provider archives now build with Rust 1.101.0 and Zig 0.17.1 and include updated dependencies and multipart recovery changes. Their bytes and toolchain provenance change. On upgrade, stack-shared handlers and custom resources advance through the existing ownership-safe replacement path. Deployment-scoped handlers update their code in place. The custom-resource wire contract is unchanged.
+### Provider build toolchain, dependencies, and multipart recovery updated
+
+Provider archives now build with Rust 1.101.0 and Zig 0.17.1 and include updated dependencies, sovereign partition S3/callback host matching (EUSC, ISO-E, ISO-F), full XML reference decoding in S3 and CloudFront responses, jittered CloudFront invalidation retry backoff, and multipart write retry and cancellation recovery. Their bytes and toolchain provenance change. On upgrade, stack-shared handlers and custom resources advance through the existing ownership-safe replacement path. Deployment-scoped handlers update their code in place. The custom-resource wire contract is unchanged.
 
 Multipart creation and completion now use the configured destination retry limit independently of each part. The summary includes these requests in `putObject.wireAttempts` and counts a cataloged multipart skip once. Cleanup of incomplete uploads is best effort. A lifecycle rule can remove remaining parts if S3 never returns an upload ID or the invocation runs out of time.
+
+### Cataloged sources package directory output from CDK asset bundling
+
+`Source.asset` now packages directory output from CDK asset `bundling` into an authenticated cataloged archive instead of falling back to an uncataloged CDK asset. Single-file archive outputs and skipped bundling continue to work through standard CDK assets.
+
+Affected: apps passing `bundling` with directory output to Shin's `Source.asset`. Their source asset hash changes once and CDK uploads the newly cataloged archive again; unchanged destination objects are still skipped.
 
 ### Object asset hash salts are hashed by content
 

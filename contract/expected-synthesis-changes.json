@@ -1,6 +1,0 @@
-{
-  ".verification-assets/cdk.out/verify/multipart-archive/ShinBucketDeploymentMultipartArchiveDemo.assets.json": "New multipart-archive verification scenario (34 MiB file exercising five 8 MiB multipart upload parts).",
-  ".verification-assets/cdk.out/verify/multipart-archive/ShinBucketDeploymentMultipartArchiveDemo.template.json": "New multipart-archive verification scenario (34 MiB file exercising five 8 MiB multipart upload parts).",
-  ".verification-assets/cdk.out/verify/multipart-archive/manifest.json": "New multipart-archive verification scenario assembly manifest.",
-  ".verification-assets/cdk.out/verify/multipart-archive/tree.json": "New multipart-archive verification scenario construct tree."
-}

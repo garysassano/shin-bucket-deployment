@@ -51,23 +51,25 @@ See the [full property mapping](#bucketdeployment-property-mapping) for replaced
 
 ## Why Build This
 
-The official `BucketDeployment` is a good default for many stacks, but its provider is built around AWS CLI copy/sync orchestration. Shin uses a purpose-built Rust Lambda function and a configuration model that exposes provider identity separately from request-scoped transfer controls.
+The official `BucketDeployment` is a good default for many stacks, whether using its legacy Python and AWS CLI handler or the newer Node.js 24 handler enabled by `@aws-cdk/aws-s3-deployment:modernResource`. Shin uses a purpose-built Rust Lambda function and a configuration model that exposes provider identity separately from request-scoped transfer controls.
 
-| Advantage                   | What changes                                                                                                                                                                                                                                                                                                                        |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Leaner runtime              | Shin's provider runs on the [Lambda Rust runtime](https://github.com/aws/aws-lambda-rust-runtime) (`provided.al2023`) instead of the Python runtime used upstream. In practice, the lower runtime overhead can mean faster cold starts and a lower memory footprint. See [lambda-perf](https://maxday.github.io/lambda-perf/).      |
-| Direct AWS SDK operations   | S3 copy, upload, and delete work is executed through Rust SDK calls instead of the upstream provider's `aws s3 cp`, `aws s3 sync`, and `aws s3 rm` subprocesses.                                                                                                                                                                    |
-| Archive-aware planning      | For extracted assets, the provider plans directly from the zip archive instead of extracting the whole archive to a working directory before syncing.                                                                                                                                                                               |
-| Invocation-wide memory cap  | Central-directory planning and every source archive share a source-memory budget capped at half the provider's actual Lambda memory by default; destination cleanup retains manifest metadata plus stale keys capped at 4 MiB each for the current and previous namespaces, then re-lists one S3 page at a time if a cap overflows. |
-| Bounded fail-fast transfers | Transfer concurrency is capped by `transfer.maxConcurrency`. The first observed failure or panic stops admission and drains outstanding work before cleanup or invalidation can continue.                                                                                                                                           |
-| Skips unchanged objects     | Unchanged objects are identified from one destination listing and never re-uploaded. This is why only SSE-S3 destinations are supported: the comparison needs the destination `ETag` to be a plaintext MD5.                                                                                                                         |
-| Bounded marker replacement  | Marker-free entries stream directly. Marker entries use deterministic simultaneous replacement with one exact-length planning pass and a second retryable streaming pass only when upload is required; neither pass retains the complete entry or output.                                                                           |
-| Safer destination moves     | Opt-in cleanup deploys new content first, infers the previous prefix, and preserves overlapping current namespaces. See [Destination Lifecycle](#destination-lifecycle).                                                                                                                                                            |
+| Advantage                   | What changes                                                                                                                                                                                                                                                                                                                                                        |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Leaner runtime              | Shin's provider runs on the [Lambda Rust runtime](https://github.com/aws/aws-lambda-rust-runtime) (`provided.al2023`) instead of the Python or Node.js runtimes used upstream. In practice, the lower runtime overhead can mean faster cold starts and a lower memory footprint. See [lambda-perf](https://maxday.github.io/lambda-perf/).                          |
+| Direct signed HTTP client   | S3 and CloudFront requests are signed with SigV4 and sent directly over `hyper` and `rustls`, without the AWS CLI subprocesses or a full cloud SDK runtime.                                                                                                                                                                                                         |
+| Archive-aware planning      | For extracted assets, the provider plans directly from the zip archive instead of extracting the whole archive to a working directory before syncing.                                                                                                                                                                                                               |
+| Invocation-wide memory cap  | Central-directory planning and every source archive share a source-memory budget capped at half the provider's actual Lambda memory by default; destination cleanup retains manifest metadata plus stale keys capped at 4 MiB each for the current and previous namespaces, then re-lists one S3 page at a time if a cap overflows.                                 |
+| Bounded fail-fast transfers | Transfer concurrency is capped by `transfer.maxConcurrency`. The first observed failure or panic stops admission and drains outstanding work before cleanup or invalidation can continue.                                                                                                                                                                           |
+| Skips unchanged objects     | Unchanged objects are identified from one destination listing and never re-uploaded. Marker-free files of 32 MiB or more upload in parallel 8 MiB multipart parts with `x-amz-meta-shin-content-md5` metadata so cataloged sources can still skip them. Only SSE-S3 destinations are supported so object identities stay plaintext MD5 or compound multipart ETags. |
+| Bounded marker replacement  | Marker-free entries stream directly. Marker entries use deterministic simultaneous replacement with one exact-length planning pass and a second retryable streaming pass only when upload is required; neither pass retains the complete entry or output.                                                                                                           |
+| Safer destination moves     | Opt-in cleanup deploys new content first, infers the previous prefix, and preserves overlapping current namespaces. See [Destination Lifecycle](#destination-lifecycle).                                                                                                                                                                                            |
 
 ## Benchmark Snapshots
 
 > [!CAUTION]
 > These charts are illustrative, not performance guarantees or guidance for production defaults. See [Benchmark](docs/benchmark.md) for the supporting evidence.
+
+The snapshots below compare Shin against upstream AWS CDK's `modernResource` Node.js 24 `arm64` handler at 2048 MiB with 64 max transfers.
 
 <img src="https://raw.githubusercontent.com/garysassano/shin-bucket-deployment/main/benchmarks/snapshots/mixed-2048mib-64.svg" alt="ShinBucketDeployment mixed 2048 MiB max concurrency 64 benchmark" width="100%">
 
@@ -77,7 +79,7 @@ The official `BucketDeployment` is a good default for many stacks, but its provi
 
 ## Construct API
 
-Only `sources` and `destination` are required. Sources accept any upstream CDK `ISource`; Shin also provides `Source.asset`, `Source.bucket`, `Source.data`, `Source.jsonData`, and `Source.yamlData` helpers.
+Only `sources` and `destination` are required. Sources accept any upstream CDK `ISource`; Shin also provides `Source.asset`, `Source.bucket`, `Source.data`, `Source.jsonData`, and `Source.yamlData` helpers. `Source.asset` packages directory output from CDK asset `bundling` into an authenticated cataloged archive (single-file archive outputs and skipped bundling continue to work through standard CDK assets). You can also register CDK Blueprints (`PropertyInjectors`) against `ShinBucketDeployment.PROPERTY_INJECTION_ID` to supply default props before validation.
 
 ```ts
 interface ShinBucketDeploymentProps {
@@ -128,7 +130,7 @@ interface ShinBucketDeploymentProps {
     readonly memorySize?: number; // Default: 2048 MiB
     readonly failureDiagnostics?: FailureDiagnostics; // Default: STANDARD
     readonly role?: IRole; // Default: create a role following the handler sharing mode
-    readonly logGroup?: ILogGroupRef; // Default: Lambda-managed log group
+    readonly logGroup?: ILogGroupRef; // Default: CDK-managed when @aws-cdk/aws-lambda:useCdkManagedLogGroup is enabled; otherwise Lambda-managed
     readonly vpc?: IVpc; // Default: no VPC
     readonly vpcSubnets?: SubnetSelection; // Default: VPC default selection
     readonly securityGroups?: ISecurityGroup[]; // Default: dedicated group in a VPC
@@ -198,7 +200,7 @@ The constructed deployment exposes these values and methods; these are construct
 | `contentType`                                                                                                                                                 | Shin automatically infers `Content-Type` from each deployed object's file extension, with `application/octet-stream` as the fallback.                  |
 | `serverSideEncryption`, `serverSideEncryptionAwsKmsKeyId`, `serverSideEncryptionCustomerAlgorithm`                                                            | Only SSE-S3 destinations are supported, which S3 applies by default. SSE-C, SSE-KMS, and SSE-DSSE are rejected.                                        |
 | `ephemeralStorageSize`                                                                                                                                        | The provider does not stage archives or extracted files in Lambda `/tmp`.                                                                              |
-| `signContent`                                                                                                                                                 | The provider uses AWS SDK calls directly, not the upstream AWS CLI upload path.                                                                        |
+| `signContent`                                                                                                                                                 | The provider signs S3 HTTP requests directly, not through the upstream AWS CLI upload path.                                                            |
 | `useEfs`                                                                                                                                                      | EFS is not needed because the provider streams data with bounded memory instead of staging archives or extracted files on disk.                        |
 
 ## Destination Lifecycle
@@ -247,7 +249,7 @@ Set `destinationLifecycle.onDelete.deleteCurrentObjects` to `true` only when cur
 
 ## How It Works
 
-Shin plans extracted assets directly from ranged S3 reads without staging complete archives or entries in Lambda `/tmp`. It compares the deployment plan with the destination, streams changed objects with bounded concurrency and memory, optionally removes stale objects, and then creates any configured CloudFront invalidation. Direct-copy sources use S3 `CopyObject` instead of extraction.
+Shin plans extracted assets directly from ranged S3 reads without staging complete archives or entries in Lambda `/tmp`. It compares the deployment plan with the destination, streams changed objects with bounded concurrency and memory using `PutObject` (or parallel 8 MiB multipart uploads for marker-free entries of 32 MiB or more), optionally removes stale objects, and then creates any configured CloudFront invalidation. Direct-copy sources use S3 `CopyObject` instead of extraction.
 
 Content checks and write reconciliation use SSE-S3 object identities; other destination encryption modes are rejected during synthesis. Transfer failures stop later cleanup and invalidation, and structured diagnostics are emitted without resource identifiers or presigned URLs.
 
