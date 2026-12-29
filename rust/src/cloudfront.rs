@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+use crate::s3::retry::{capped_exponential_backoff_millis, full_jitter_delay};
 use crate::state::AppState;
 
 /// Progressive poll cadence: CloudFront invalidations routinely complete in 3–10 seconds,
@@ -13,6 +14,9 @@ const INVALIDATION_POLL_INTERVAL: Duration = Duration::from_secs(20);
 /// Jitter added to each poll so stacks deploying many distributions at once do not
 /// synchronize their GetInvalidation cadence.
 const INVALIDATION_POLL_JITTER: Duration = Duration::from_secs(3);
+const CREATE_MAX_RETRIES: usize = 3;
+const CREATE_RETRY_BASE_DELAY_MS: u64 = 1_000;
+const CREATE_RETRY_MAX_DELAY_MS: u64 = 10_000;
 const MAX_INVALIDATION_PATH_CHARACTERS: usize = 4_000;
 const MAX_INVALIDATION_PATHS: usize = 3_000;
 const MAX_WILDCARD_INVALIDATION_PATHS: usize = 15;
@@ -68,10 +72,12 @@ pub(crate) async fn create_invalidation(
                 );
                 sleep_until(retry_at).await;
             }
-            Err(error) if error.is_retryable_status_or_transport() && attempt < 3 => {
+            Err(error)
+                if error.is_retryable_status_or_transport() && attempt < CREATE_MAX_RETRIES =>
+            {
                 attempt += 1;
-                let Some(retry_at) =
-                    next_wait_before_deadline(Instant::now(), deadline, Duration::from_secs(2))
+                let delay = create_retry_delay(attempt, fastrand::u64(..));
+                let Some(retry_at) = next_wait_before_deadline(Instant::now(), deadline, delay)
                 else {
                     return Err(error.into());
                 };
@@ -167,6 +173,15 @@ fn capacity_retry_interval() -> Duration {
         ))
 }
 
+fn create_retry_delay(attempt: usize, sample: u64) -> Duration {
+    let cap = capped_exponential_backoff_millis(
+        attempt,
+        CREATE_RETRY_BASE_DELAY_MS,
+        CREATE_RETRY_MAX_DELAY_MS,
+    );
+    full_jitter_delay(cap, sample)
+}
+
 pub(crate) fn validate_invalidation_paths(paths: &[String]) -> Result<i32> {
     ensure!(
         !paths.is_empty(),
@@ -233,9 +248,10 @@ mod tests {
     use crate::state::AppState;
 
     use super::{
-        INVALIDATION_POLL_INTERVAL, INVALIDATION_POLL_JITTER, MAX_INVALIDATION_PATH_CHARACTERS,
-        MAX_INVALIDATION_PATHS, MAX_WILDCARD_INVALIDATION_PATHS, PROGRESSIVE_POLL_BASE_SECS,
-        create_invalidation, invalidation_quantity, next_poll_at, poll_interval,
+        CREATE_RETRY_BASE_DELAY_MS, CREATE_RETRY_MAX_DELAY_MS, INVALIDATION_POLL_INTERVAL,
+        INVALIDATION_POLL_JITTER, MAX_INVALIDATION_PATH_CHARACTERS, MAX_INVALIDATION_PATHS,
+        MAX_WILDCARD_INVALIDATION_PATHS, PROGRESSIVE_POLL_BASE_SECS, create_invalidation,
+        create_retry_delay, invalidation_quantity, next_poll_at, poll_interval,
         validate_invalidation_paths,
     };
 
@@ -435,5 +451,56 @@ mod tests {
         let steady = poll_interval(99);
         assert!(steady >= INVALIDATION_POLL_INTERVAL);
         assert!(steady <= INVALIDATION_POLL_INTERVAL + INVALIDATION_POLL_JITTER);
+    }
+
+    #[test]
+    fn create_retry_delay_uses_capped_exponential_full_jitter() {
+        for attempt in 1_usize..=5 {
+            let expected_cap = CREATE_RETRY_BASE_DELAY_MS
+                .saturating_mul(1_u64 << attempt.saturating_sub(1).min(16))
+                .min(CREATE_RETRY_MAX_DELAY_MS);
+            assert_eq!(create_retry_delay(attempt, 0), Duration::ZERO);
+            assert_eq!(
+                create_retry_delay(attempt, expected_cap),
+                Duration::from_millis(expected_cap)
+            );
+            assert_eq!(
+                create_retry_delay(attempt, expected_cap + 1),
+                Duration::ZERO
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidation_creation_retries_transient_5xx_with_backoff() {
+        let replay = StaticReplayClient::new(vec![
+            cloudfront_event(
+                503,
+                "<ErrorResponse><Error><Code>ServiceUnavailable</Code></Error></ErrorResponse>",
+            ),
+            cloudfront_event(
+                500,
+                "<ErrorResponse><Error><Code>InternalError</Code></Error></ErrorResponse>",
+            ),
+            created_invalidation_event(),
+        ]);
+        let state = cloudfront_replay_state(replay.clone());
+        let started = Instant::now();
+
+        let created = create_invalidation(
+            &state,
+            "DISTRIBUTION",
+            &["/*".to_string()],
+            true,
+            "reference",
+            false,
+            started + Duration::from_secs(60),
+        )
+        .await
+        .expect("transient 5xx retries should succeed")
+        .expect("waiting returns invalidation");
+
+        assert_eq!(created.invalidation_id, "INVALIDATION");
+        assert_eq!(replay.actual_requests().count(), 3);
     }
 }
