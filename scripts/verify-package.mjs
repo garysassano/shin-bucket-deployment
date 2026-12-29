@@ -444,6 +444,7 @@ function verifyTarball(tarball, workDir) {
     !peerDependencyNames.includes("zod"),
     "zod must not leak into the published package peerDependencies.",
   );
+  return packedPackageJson.devDependencies;
 }
 
 function verifyStagedProviderArchive(consumerDir, assemblyDir, arch) {
@@ -565,7 +566,7 @@ function verifyCatalogedConsumerAsset(assemblyDir) {
   );
 }
 
-function verifyConsumerInstall(tarball, workDir) {
+function verifyConsumerInstall(tarball, workDir, peers) {
   const consumerDir = join(workDir, "consumer");
   mkdirSync(consumerDir, { recursive: true });
   writeFileSync(
@@ -575,20 +576,9 @@ function verifyConsumerInstall(tarball, workDir) {
   mkdirSync(join(consumerDir, "site"));
   writeFileSync(join(consumerDir, "site", "index.html"), "ok");
 
-  run(
-    "npm",
-    [
-      "install",
-      "--ignore-scripts",
-      "--no-audit",
-      "--no-fund",
-      tarball,
-      "aws-cdk-lib@2.276.0",
-      "constructs@10.6.0",
-      "typescript@6.0.3",
-    ],
-    { cwd: consumerDir },
-  );
+  run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", tarball, ...peers], {
+    cwd: consumerDir,
+  });
 
   assert(
     !existsSync(join(consumerDir, "node_modules", "cargo-lambda-cdk")),
@@ -831,29 +821,35 @@ function verifyConsumerInstall(tarball, workDir) {
       'assert.equal(compilerLoads, 1, "invalid sharing must fail before loading the compiler peer");',
       "for (const architecture of [Architecture.ARM_64, Architecture.X86_64]) {",
       '  const archive = join(packageRoot, "assets", "bootstrap-" + architecture.name, "bootstrap.zip");',
+      '  const id = "Prebuilt-" + architecture.name;',
+      '  const handler = () => Object.keys(Template.fromStack(create(id, { architecture }).stack).findResources("AWS::Lambda::Function"))[0];',
+      "  const original = handler();",
       '  renameSync(archive, archive + ".hidden");',
       "  try {",
       '    assert.throws(() => create("Missing-" + architecture.name, { architecture }), error => error instanceof ValidationError && error.code === "ShinBucketDeploymentPrebuiltProviderArchiveMissing" && error.message.includes("bootstrap-" + architecture.name + "/bootstrap.zip") && error.message.includes("pnpm build:bootstrap") && error.message.includes("providerLambda.localBuild"));',
       '    assert.equal(compilerLoads, 1, "a missing prebuilt archive must not load the compiler peer");',
+      '    writeFileSync(archive, "different bootstrap");',
+      '    assert.notEqual(handler(), original, "a new app must see the rebuilt provider archive");',
       '  } finally { renameSync(archive + ".hidden", archive); }',
       "}",
       "Module._load = originalLoad;",
       "",
     ].join("\n"),
   );
-  run("node", ["build-modes.cjs"], { cwd: consumerDir });
+  run(process.execPath, ["build-modes.cjs"], { cwd: consumerDir });
 
   writeFileSync(
     join(consumerDir, "provider-subnets.cjs"),
     [
       'const assert = require("node:assert/strict");',
-      'const { App, Fn, Stack, Token } = require("aws-cdk-lib");',
+      'const { App, CfnParameter, Fn, Stack, Token } = require("aws-cdk-lib");',
       'const { Template } = require("aws-cdk-lib/assertions");',
       'const { Subnet, SubnetType, Vpc } = require("aws-cdk-lib/aws-ec2");',
       'const { Bucket } = require("aws-cdk-lib/aws-s3");',
       `const { ShinBucketDeployment, Source } = require("${packageName}");`,
       `const app = new App({ outdir: ${JSON.stringify(join(workDir, "cdk.out-provider-subnets"))} });`,
       'const stack = new Stack(app, "SubnetStack");',
+      'new CfnParameter(stack, "SubnetId", { type: "AWS::EC2::Subnet::Id" });',
       'const vpc = new Vpc(stack, "Vpc", {',
       '  availabilityZones: ["eu-central-1a", "eu-central-1b"], natGateways: 0,',
       '  subnetConfiguration: [{ name: "App", subnetType: SubnetType.PRIVATE_ISOLATED }],',
@@ -873,7 +869,7 @@ function verifyConsumerInstall(tarball, workDir) {
       "assert.equal(first.handlerFunction, equivalent.handlerFunction);",
       "assert.equal(filterCalls, 2);",
       'const importedVpc = Vpc.fromVpcAttributes(stack, "ImportedVpc", {',
-      '  vpcId: "vpc-imported", availabilityZones: ["eu-central-1a"],',
+      '  vpcId: "vpc-0123456789abcdef0", availabilityZones: ["eu-central-1a"],',
       '  isolatedSubnetIds: [Fn.ref("SubnetId")], isolatedSubnetRouteTableIds: ["rtb-imported"],',
       "});",
       'const sameSubnet = Subnet.fromSubnetAttributes(stack, "SameSubnet", {',
@@ -929,8 +925,20 @@ function main() {
     console.log(
       `Verifying ${packageName} on Node ${process.version}; tarball SHA-256: ${sha256File(tarball)}`,
     );
-    verifyTarball(tarball, workDir);
-    verifyConsumerInstall(tarball, workDir);
+    const dev = verifyTarball(tarball, workDir);
+    const floor = ["aws-cdk-lib@2.276.0", "constructs@10.6.0", "typescript@6.0.3"];
+    const pinned = ["aws-cdk-lib", "constructs", "typescript"].map((name) => {
+      const version = dev?.[name];
+      assert(/^\d+\.\d+\.\d+$/.test(version), `Missing exact development version for ${name}`);
+      return `${name}@${version}`;
+    });
+    for (const [label, peers] of [
+      ["floor", floor],
+      ["pinned", pinned],
+    ]) {
+      console.log(`Checking ${label} consumer with ${peers.join(", ")}`);
+      verifyConsumerInstall(tarball, join(workDir, label), peers);
+    }
     console.log(`Verified ${packageName} package smoke test.`);
     if (options.packDestination) {
       console.log(`TARBALL=${tarball}`);

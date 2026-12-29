@@ -1,4 +1,10 @@
-import { AssetHashType, BundlingFileAccess, BundlingOutput, Token, Validations } from "aws-cdk-lib";
+import {
+  AssetHashType,
+  BundlingFileAccess,
+  BundlingOutput,
+  Token,
+  Validations,
+} from "aws-cdk-lib/core";
 import type { Construct } from "constructs";
 import { DEFAULT_PROVIDER_LAMBDA_MEMORY_SIZE_MIB } from "./defaults";
 import { DestinationWriteRetryJitter, FailureDiagnostics, ProviderSharing } from "./enums";

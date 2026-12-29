@@ -2,7 +2,6 @@ import { type Hash, createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import { AssetHashType, IgnoreMode, IgnoreStrategy, Token } from "aws-cdk-lib";
 import type { IBucket } from "aws-cdk-lib/aws-s3";
 import { Asset, type AssetOptions } from "aws-cdk-lib/aws-s3-assets";
 import {
@@ -12,6 +11,7 @@ import {
   type SourceConfig,
   type SourceDataOptions,
 } from "aws-cdk-lib/aws-s3-deployment";
+import { AssetHashType, IgnoreMode, IgnoreStrategy, Token } from "aws-cdk-lib/core";
 import { DISABLE_ASSET_STAGING_CONTEXT } from "aws-cdk-lib/cx-api";
 import type { Construct } from "constructs";
 import { ValidationError } from "./errors";

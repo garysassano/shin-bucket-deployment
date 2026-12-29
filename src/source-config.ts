@@ -1,5 +1,5 @@
-import type { Stack } from "aws-cdk-lib";
 import { MarkerEncoding, type SourceConfig } from "aws-cdk-lib/aws-s3-deployment";
+import type { Stack } from "aws-cdk-lib/core";
 import { trustedSourceCatalog } from "./cataloged-source";
 
 const MARKER_ENCODINGS: ReadonlySet<string> = new Set(Object.values(MarkerEncoding));

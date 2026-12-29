@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { Duration, Stack } from "aws-cdk-lib";
 import type { ISecurityGroup, IVpc, SubnetSelection } from "aws-cdk-lib/aws-ec2";
 import type { IRole } from "aws-cdk-lib/aws-iam";
 import { Architecture, Code, Function as LambdaFunction, Runtime } from "aws-cdk-lib/aws-lambda";
 import type { ILogGroupRef } from "aws-cdk-lib/aws-logs";
-import type { Construct } from "constructs";
+import { Duration, Stack } from "aws-cdk-lib/core";
+import type { Construct, IConstruct } from "constructs";
 import { DEFAULT_FAILURE_DIAGNOSTICS, DEFAULT_PROVIDER_LAMBDA_MEMORY_SIZE_MIB } from "./defaults";
 import { FailureDiagnostics, ProviderSharing } from "./enums";
 import { ValidationError } from "./errors";
@@ -22,13 +22,9 @@ const ISOLATED_HANDLER_ID = isolatedHandlerId(WIRE_SCHEMA_ID);
 export function isolatedHandlerId(schemaId: string): string {
   return `${SHARED_HANDLER_ID_PREFIX}${schemaId}`;
 }
-// Handler identity is recomputed for every construct, so this memoizes digests of
-// the prebuilt bootstrap archives, which cannot change during a synthesis. The
-// cache lives for the whole process rather than per-`App`, which is correct for an
-// installed package but means a long-lived process that swaps archive fixtures
-// under the same path — a test runner, most likely — keeps observing the first
-// digest it read.
-const fileSha256Cache = new Map<string, string>();
+// Archives are immutable for one application synthesis. A watch process can
+// rebuild them between apps, even at the same path and with a preserved mtime.
+const archiveDigests = new WeakMap<IConstruct, Map<string, string>>();
 
 // Lambda's documented invocation ceiling, 900 seconds:
 // https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html
@@ -91,7 +87,11 @@ export function getOrCreateHandler(
         stack,
         config,
         architecture,
-        prebuiltHandlerSourceIdentity(architecture, prebuiltBootstrapArchive as string),
+        prebuiltHandlerSourceIdentity(
+          stack.node.root,
+          architecture,
+          prebuiltBootstrapArchive as string,
+        ),
         selectedSubnets?.subnetIds,
       )}`
     : ISOLATED_HANDLER_ID;
@@ -151,22 +151,28 @@ export function getOrCreateHandler(
 }
 
 function prebuiltHandlerSourceIdentity(
+  root: IConstruct,
   architecture: Architecture,
   prebuiltBootstrapArchive: string,
 ): Record<string, string> {
   return {
     kind: "prebuilt",
     architecture: architecture.name,
-    bootstrapArchiveSha256: fileSha256(prebuiltBootstrapArchive),
+    bootstrapArchiveSha256: fileSha256(root, prebuiltBootstrapArchive),
     wireSchemaId: WIRE_SCHEMA_ID,
   };
 }
 
-function fileSha256(path: string): string {
-  const cached = fileSha256Cache.get(path);
+function fileSha256(root: IConstruct, path: string): string {
+  let cache = archiveDigests.get(root);
+  if (!cache) {
+    cache = new Map();
+    archiveDigests.set(root, cache);
+  }
+  const cached = cache.get(path);
   if (cached !== undefined) return cached;
   const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
-  fileSha256Cache.set(path, digest);
+  cache.set(path, digest);
   return digest;
 }
 

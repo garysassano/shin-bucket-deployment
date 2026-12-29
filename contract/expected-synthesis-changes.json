@@ -138,5 +138,7 @@
   ".verification-assets/cdk.out/verify/stale-object-retention-updated/ShinBucketDeploymentStaleObjectRetentionDemo.assets.json": "The template asset digest follows the synthesized stack.",
   ".verification-assets/cdk.out/verify/stale-object-retention-updated/ShinBucketDeploymentStaleObjectRetentionDemo.template.json": "CDK minimizes IAM policies, resolves the partition and updates metadata. The verification app deletes managed provider log groups and denies their recreation.",
   ".verification-assets/cdk.out/verify/stale-object-retention-updated/manifest.json": "The assembly records the recommended flags and updated stack template.",
-  ".verification-assets/cdk.out/verify/stale-object-retention-updated/tree.json": "The construct tree reflects the recommended CDK flags."
+  ".verification-assets/cdk.out/verify/stale-object-retention-updated/tree.json": "The construct tree reflects the recommended CDK flags.",
+  "declaration local-build.d.ts": "Imports core CDK types from `aws-cdk-lib/core` instead of the `aws-cdk-lib` root barrel.",
+  "declaration shin-bucket-deployment.d.ts": "Updates the `providerLambda.logGroup` JSDoc default to reflect `@aws-cdk/aws-lambda:useCdkManagedLogGroup`."
 }

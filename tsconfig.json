@@ -21,6 +21,6 @@
     "test/**/*.ts",
     "scenarios/**/*.ts",
     "benchmarks/**/*.ts",
-    "vitest.config.ts"
+    "vitest.config.mts"
   ]
 }

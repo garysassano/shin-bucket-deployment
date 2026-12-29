@@ -1,8 +1,8 @@
-import { Stack, Validations } from "aws-cdk-lib";
 import type { IDistributionRef } from "aws-cdk-lib/aws-cloudfront";
 import { Effect, PolicyStatement } from "aws-cdk-lib/aws-iam";
 import type { Function as LambdaFunction } from "aws-cdk-lib/aws-lambda";
 import { type Bucket, BucketGrants, type IBucket } from "aws-cdk-lib/aws-s3";
+import { Stack, Validations } from "aws-cdk-lib/core";
 import type { Construct, IDependable } from "constructs";
 
 interface DestinationPermissions {

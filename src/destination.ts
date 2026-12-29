@@ -1,5 +1,5 @@
-import { Stack } from "aws-cdk-lib";
 import { type Bucket, CfnBucket } from "aws-cdk-lib/aws-s3";
+import { Stack } from "aws-cdk-lib/core";
 import type { Construct } from "constructs";
 import { ValidationError } from "./errors";
 

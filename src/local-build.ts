@@ -5,7 +5,7 @@ import type {
   DockerImage,
   DockerVolume,
   ILocalBundling,
-} from "aws-cdk-lib";
+} from "aws-cdk-lib/core";
 
 export interface ShinBucketDeploymentBundlingCommandHooks {
   /**

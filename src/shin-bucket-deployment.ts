@@ -1,4 +1,3 @@
-import { CustomResource, Lazy, Stack, Tags, Token, Validations } from "aws-cdk-lib";
 import type { IDistributionRef } from "aws-cdk-lib/aws-cloudfront";
 import type { ISecurityGroup, IVpc, SubnetSelection } from "aws-cdk-lib/aws-ec2";
 import type { IRole } from "aws-cdk-lib/aws-iam";
@@ -6,6 +5,7 @@ import type { Architecture, Function as LambdaFunction } from "aws-cdk-lib/aws-l
 import type { ILogGroupRef } from "aws-cdk-lib/aws-logs";
 import { Bucket, type IBucket } from "aws-cdk-lib/aws-s3";
 import type { ISource, SourceConfig } from "aws-cdk-lib/aws-s3-deployment";
+import { CustomResource, Lazy, Stack, Tags, Token, Validations } from "aws-cdk-lib/core";
 import { Construct } from "constructs";
 import { DEFAULT_MAX_COMPRESSION_RATIO, DEFAULT_MAX_UNCOMPRESSED_ENTRY_BYTES } from "./defaults";
 import {
@@ -416,7 +416,7 @@ export interface ShinBucketDeploymentProviderLambdaOptions {
    * group. Shin does not manage the group's removal policy, which stays
    * caller- and CDK-controlled.
    *
-   * @default - a default log group created by Lambda
+   * @default - CDK-managed log group when `@aws-cdk/aws-lambda:useCdkManagedLogGroup` is enabled; otherwise Lambda-managed
    */
   readonly logGroup?: ILogGroupRef;
 
