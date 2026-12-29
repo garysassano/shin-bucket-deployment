@@ -29,6 +29,17 @@ on:
         required: true
         default: shin,aws
         type: string
+      config:
+        description: Committed benchmark configuration file
+        required: true
+        default: benchmarks/configs/canonical.json
+        type: choice
+        options:
+          - benchmarks/configs/canonical.json
+          - benchmarks/configs/multipart-large-2048-64.json
+          - benchmarks/configs/copy-archives-2048-64.json
+          - benchmarks/configs/uncataloged-2048-64.json
+          - benchmarks/configs/marker-replacement-2048-32.json
       max_wall_clock_minutes:
         description: Approved wall-clock cap for each repetition
         required: true
@@ -68,7 +79,9 @@ jobs:
 
       - name: Validate shared inputs
         env:
+          CONFIG: ${{ inputs.config }}
           IMPLEMENTATIONS: ${{ inputs.implementations }}
+          PUBLISH_RESULTS: ${{ inputs.publish_results }}
           RUN_ID: ${{ inputs.run_id }}
           SNAPSHOT_DATE: ${{ inputs.snapshot_date }}
           SOURCE_REF: ${{ inputs.source_ref }}
@@ -78,6 +91,11 @@ jobs:
           [[ "$RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]
           [[ "$SNAPSHOT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
           [[ "$IMPLEMENTATIONS" == "shin" || "$IMPLEMENTATIONS" == "shin,aws" ]]
+          test -f "$CONFIG"
+          if [[ "$PUBLISH_RESULTS" == "true" && "$CONFIG" != "benchmarks/configs/canonical.json" ]]; then
+            echo "publish_results=true is only supported for benchmarks/configs/canonical.json." >&2
+            exit 1
+          fi
 
       - name: Install pnpm
         uses: pnpm/action-setup@v6
@@ -218,6 +236,7 @@ jobs:
       - name: Run full benchmark repetition
         env:
           COMPARISON_VARIANT: ${{ inputs.comparison_variant }}
+          CONFIG: ${{ inputs.config }}
           DECISION_RUN_ID: ${{ inputs.decision_run_id }}
           IMPLEMENTATIONS: ${{ inputs.implementations }}
           MAX_WALL_CLOCK_MINUTES: ${{ inputs.max_wall_clock_minutes }}
@@ -226,10 +245,11 @@ jobs:
           SNAPSHOT_DATE: ${{ inputs.snapshot_date }}
         run: |
           pnpm benchmark:run-assets -- \
-            --config benchmarks/configs/canonical.json \
+            --config "$CONFIG" \
             --run-id "$RUN_ID" \
             --start-repetition "$REPETITION" \
             --repetitions 1 \
+            --repetition-parallelism 5 \
             --approved-through-repetition 5 \
             --max-wall-clock-minutes "$MAX_WALL_CLOCK_MINUTES" \
             --implementations "$IMPLEMENTATIONS" \
@@ -311,10 +331,11 @@ jobs:
 
       - name: Merge and validate repetition evidence
         env:
+          CONFIG: ${{ inputs.config }}
           RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/merge-shards.js \
-            --config benchmarks/configs/canonical.json \
+            --config "$CONFIG" \
             --input-directory "$RUNNER_TEMP/benchmark-shards" \
             --output-file "$RESULTS_FILE" \
             --run-id "$RUN_ID" \
@@ -348,10 +369,11 @@ jobs:
 
       - name: Render Actions summary
         env:
+          CONFIG: ${{ inputs.config }}
           RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/ci-summary.js \
-            --config benchmarks/configs/canonical.json \
+            --config "$CONFIG" \
             --input-file "$RESULTS_FILE" \
             --output-file "$REPORT_ROOT/summary.md" \
             --run-id "$RUN_ID" \
@@ -361,10 +383,11 @@ jobs:
 
       - name: Render comparison report
         env:
+          CONFIG: ${{ inputs.config }}
           RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/comparison-report.js \
-            --config benchmarks/configs/canonical.json \
+            --config "$CONFIG" \
             --input-file "$RESULTS_FILE" \
             --output-file "$REPORT_ROOT/report.md" \
             --run-id "$RUN_ID" \
@@ -373,10 +396,11 @@ jobs:
 
       - name: Render provider telemetry
         env:
+          CONFIG: ${{ inputs.config }}
           RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/telemetry-table.js \
-            --config benchmarks/configs/canonical.json \
+            --config "$CONFIG" \
             --input-file "$RESULTS_FILE" \
             --output-file "$REPORT_ROOT/telemetry.md" \
             --run-id "$RUN_ID" \
@@ -384,12 +408,13 @@ jobs:
             --preview false
 
       - name: Render profile snapshots
-        if: ${{ inputs.implementations == 'shin,aws' }}
+        if: ${{ inputs.implementations == 'shin,aws' && inputs.config == 'benchmarks/configs/canonical.json' }}
         env:
+          CONFIG: ${{ inputs.config }}
           RUN_ID: ${{ inputs.run_id }}
         run: |
           node dist/benchmarks/src/render/readme-snapshot.js \
-            --config benchmarks/configs/canonical.json \
+            --config "$CONFIG" \
             --input-file "$RESULTS_FILE" \
             --output-directory "$REPORT_ROOT/snapshots" \
             --run-id "$RUN_ID" \
@@ -398,10 +423,11 @@ jobs:
 
       - name: Validate benchmark report contents
         env:
+          CONFIG: ${{ inputs.config }}
           IMPLEMENTATIONS: ${{ inputs.implementations }}
         run: |
           expected=(report.md results.jsonl runs.jsonl summary.md telemetry.md)
-          if [[ "$IMPLEMENTATIONS" == "shin,aws" ]]; then
+          if [[ "$IMPLEMENTATIONS" == "shin,aws" && "$CONFIG" == "benchmarks/configs/canonical.json" ]]; then
             expected+=(
               snapshots/large-few-1024mib-32.svg
               snapshots/large-few-2048mib-64.svg
@@ -426,7 +452,7 @@ jobs:
 
   publish:
     name: Publish complete benchmark
-    if: ${{ inputs.implementations == 'shin,aws' && inputs.publish_results }}
+    if: ${{ inputs.implementations == 'shin,aws' && inputs.publish_results && inputs.config == 'benchmarks/configs/canonical.json' }}
     needs: aggregate
     runs-on: ubuntu-24.04
     timeout-minutes: 15

@@ -174,6 +174,39 @@ describe("benchmark assets", () => {
     expect(uncataloged.sourceRoots).toEqual([uncataloged.root]);
   });
 
+  it("generates the multipart-large profile above the 32 MiB multipart threshold with selective updates", () => {
+    const baseline = ensureBenchmarkAssets({
+      assetProfile: "multipart-large",
+      state: "baseline",
+      outputRoot,
+    });
+    const changed = ensureBenchmarkAssets({
+      assetProfile: "multipart-large",
+      state: "changed",
+      outputRoot,
+    });
+
+    const bundles = listFiles(baseline.root)
+      .filter((path) => path.startsWith("assets/bundles/"))
+      .sort();
+    expect(bundles).toHaveLength(2);
+    for (const path of bundles) {
+      expect(statSync(join(baseline.root, path)).size, path).toBeGreaterThanOrEqual(
+        32 * 1024 * 1024,
+      );
+    }
+    const [unchangedBundle, changedBundle] = bundles;
+    if (!unchangedBundle || !changedBundle) {
+      throw new Error("expected two multipart-large bundle files");
+    }
+    expect(fileDigest(join(changed.root, unchangedBundle))).toBe(
+      fileDigest(join(baseline.root, unchangedBundle)),
+    );
+    expect(fileDigest(join(changed.root, changedBundle))).not.toBe(
+      fileDigest(join(baseline.root, changedBundle)),
+    );
+  });
+
   it("splits the copy-archives profile into four independently changing sources", () => {
     const baseline = ensureBenchmarkAssets({
       assetProfile: "copy-archives",

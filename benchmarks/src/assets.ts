@@ -245,6 +245,23 @@ function buildSpecs(profile: BenchmarkAssetProfile, state: BenchmarkAssetState):
     addSeries(specs, "assets/maps/vendor", ".js.map", 8, 1024 * 1024, 4 * 1024 * 1024, "json");
   }
 
+  if (profile === "multipart-large") {
+    // Two incompressible binaries strictly above the provider's 32 MiB multipart threshold
+    // (5 parts of 8 MiB each, ~72 MiB total). `bundle-0001` changes in the `changed` state
+    // while `bundle-0000` stays byte-identical, so create, unchanged, and changed phases
+    // exercise multipart create, cataloged multipart skips, and conditional multipart
+    // overwrites without exceeding Lambda /tmp for the upstream comparison handler.
+    addSeries(
+      specs,
+      "assets/bundles/bundle",
+      ".bin",
+      2,
+      34 * 1024 * 1024,
+      40 * 1024 * 1024,
+      "binary",
+    );
+  }
+
   if (state === "pruned") {
     return specs.filter((_, index) => index % 10 !== 0);
   }
@@ -508,7 +525,8 @@ function changedSalt(path: string): string {
     path.includes("vendor-0001") ||
     path.includes("image-0003") ||
     path.includes("page-0011") ||
-    path.includes("blob-0007")
+    path.includes("blob-0007") ||
+    path.includes("bundle-0001")
   ) {
     return "changed";
   }
