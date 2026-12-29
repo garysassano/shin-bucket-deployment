@@ -30,8 +30,11 @@ const CLOUDFORMATION_RESPONSE_PARTITIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("amazonaws.com.cn", &["cn-"]),
+    ("amazonaws.eu", &["eusc-"]),
     ("c2s.ic.gov", &["us-iso-"]),
     ("sc2s.sgov.gov", &["us-isob-"]),
+    ("cloud.adc-e.uk", &["eu-isoe-"]),
+    ("csp.hci.ic.gov", &["us-isof-"]),
 ];
 
 pub(crate) struct ResponsePayload {
@@ -422,7 +425,18 @@ fn region_has_partition_shape(region: &str, prefix: &str) -> bool {
     let Some(remainder) = region.strip_prefix(prefix) else {
         return false;
     };
-    let Some((area, number)) = remainder.split_once('-') else {
+    let area_and_number = if prefix == "eusc-" {
+        let Some((country, rest)) = remainder.split_once('-') else {
+            return false;
+        };
+        if country.len() != 2 || !country.bytes().all(|byte| byte.is_ascii_lowercase()) {
+            return false;
+        }
+        rest
+    } else {
+        remainder
+    };
+    let Some((area, number)) = area_and_number.split_once('-') else {
         return false;
     };
 
@@ -978,8 +992,11 @@ mod tests {
             "https://cloudformation-custom-resource-response-useast1.s3.us-east-1.amazonaws.com/response?signature=x",
             "https://cloudformation-custom-resource-response-usgovwest1.s3.us-gov-west-1.amazonaws.com/response?signature=x",
             "https://cloudformation-custom-resource-response-cnnorth1.s3.cn-north-1.amazonaws.com.cn/response?signature=x",
+            "https://cloudformation-custom-resource-response-euscdeeast1.s3.eusc-de-east-1.amazonaws.eu/response?signature=x",
             "https://cloudformation-custom-resource-response-usisoeast1.s3.us-iso-east-1.c2s.ic.gov/response?signature=x",
             "https://cloudformation-custom-resource-response-usisobeast1.s3.us-isob-east-1.sc2s.sgov.gov/response?signature=x",
+            "https://cloudformation-custom-resource-response-euisoewest1.s3.eu-isoe-west-1.cloud.adc-e.uk/response?signature=x",
+            "https://cloudformation-custom-resource-response-usisofsouth1.s3.us-isof-south-1.csp.hci.ic.gov/response?signature=x",
         ] {
             validate_response_url(valid).expect("partition callback URL must be accepted");
         }
@@ -988,6 +1005,8 @@ mod tests {
             "https://127.0.0.1/response?signature=sentinel-secret",
             "https://10.0.0.1/response?signature=sentinel-secret",
             "https://cloudformation-custom-resource-response-useast1.s3.us-west-2.amazonaws.com/response?signature=sentinel-secret",
+            "https://cloudformation-custom-resource-response-eusceast1.s3.eusc-east-1.amazonaws.eu/response?signature=sentinel-secret",
+            "https://cloudformation-custom-resource-response-euscdeeast1.s3.eusc-de-east-1.amazonaws.com/response?signature=sentinel-secret",
             "https://attacker-bucket.s3.us-east-1.amazonaws.com/response?signature=sentinel-secret",
             "https://cloudformation-custom-resource-response-useast1.s3.us-east-1.amazonaws.com.example.net/response?signature=sentinel-secret",
             "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com/response?signature=sentinel-secret",

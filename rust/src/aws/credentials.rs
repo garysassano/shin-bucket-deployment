@@ -116,10 +116,16 @@ impl AwsConfig {
 fn dns_suffix_for_region(region: &str) -> &'static str {
     if region.starts_with("cn-") {
         "amazonaws.com.cn"
+    } else if region.starts_with("eusc-") {
+        "amazonaws.eu"
     } else if region.starts_with("us-iso-") {
         "c2s.ic.gov"
     } else if region.starts_with("us-isob-") {
         "sc2s.sgov.gov"
+    } else if region.starts_with("eu-isoe-") {
+        "cloud.adc-e.uk"
+    } else if region.starts_with("us-isof-") {
+        "csp.hci.ic.gov"
     } else {
         "amazonaws.com"
     }
@@ -131,4 +137,21 @@ fn is_virtual_host_compatible_bucket(bucket: &str) -> bool {
         && bucket
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dns_suffix_for_region;
+
+    #[test]
+    fn resolves_dns_suffixes_for_all_aws_partitions() {
+        assert_eq!(dns_suffix_for_region("us-east-1"), "amazonaws.com");
+        assert_eq!(dns_suffix_for_region("us-gov-west-1"), "amazonaws.com");
+        assert_eq!(dns_suffix_for_region("cn-north-1"), "amazonaws.com.cn");
+        assert_eq!(dns_suffix_for_region("eusc-de-east-1"), "amazonaws.eu");
+        assert_eq!(dns_suffix_for_region("us-iso-east-1"), "c2s.ic.gov");
+        assert_eq!(dns_suffix_for_region("us-isob-east-1"), "sc2s.sgov.gov");
+        assert_eq!(dns_suffix_for_region("eu-isoe-west-1"), "cloud.adc-e.uk");
+        assert_eq!(dns_suffix_for_region("us-isof-south-1"), "csp.hci.ic.gov");
+    }
 }
