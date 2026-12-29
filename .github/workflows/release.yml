@@ -1,198 +1,146 @@
 name: Release
 
-# Publishing is tag-only. Manual runs execute the complete release path through
-# an npm dry run without requesting an OIDC token.
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  # Manual runs, including those targeting a tag, only rehearse publication.
+  rehearse:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/ci.yml
+
   preflight:
-    name: Validate release ref
+    name: Select the tested main package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.ci.outputs.run }}
+      artifact: ${{ steps.ci.outputs.artifact }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Validate tag, version, main ancestry, and authored notes
-        if: ${{ github.event_name == 'push' }}
+      - name: Validate tag, version, ancestry and upgrade notes
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
-          git fetch origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-          node scripts/release-notes.mjs "$GITHUB_REF_NAME" >"$RUNNER_TEMP/release-notes.md"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor HEAD origin/main
+          node scripts/release-notes.mjs "$GITHUB_REF_NAME"
 
-  checks:
-    name: Complete release gates
-    needs: preflight
-    permissions:
-      contents: read
-    uses: ./.github/workflows/checks.yml
-
-  package:
-    name: Create verified release artifact
-    needs: [preflight, checks]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "26"
-          package-manager-cache: false
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Download arm64 bootstrap
-        uses: actions/download-artifact@v8
-        with:
-          name: bootstrap-arm64
-          path: assets/bootstrap-arm64
-
-      - name: Download x86_64 bootstrap
-        uses: actions/download-artifact@v8
-        with:
-          name: bootstrap-x86_64
-          path: assets/bootstrap-x86_64
-
-      - name: Build, pack, and verify the publish artifact
+      - name: Wait for CI on this exact commit
+        id: ci
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          for arch in arm64 x86_64; do
-            if ! jq -e '.sourceDirty == false' "assets/bootstrap-${arch}/build-provenance.json" >/dev/null; then
-              echo "Refusing to publish a ${arch} bootstrap built from a dirty source tree." >&2
-              exit 1
+          api="repos/$GITHUB_REPOSITORY/actions"
+          runs="$api/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA"
+          for _ in {1..120}; do
+            run=$(gh api "$runs" | jq -ce --arg sha "$GITHUB_SHA" '
+              [.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and
+                .event == "push" and .head_branch == "main" and .head_sha == $sha)]
+              | max_by(.id) // {}')
+            if [[ $(jq -r .status <<<"$run") == completed ]]; then
+              jq -e '.conclusion == "success"' <<<"$run" >/dev/null
+              id=$(jq -er .id <<<"$run")
+              artifact=$(gh api "$api/runs/$id/artifacts?name=consumer-package" |
+                jq -er '[.artifacts[] | select(.name == "consumer-package" and .expired == false)]
+                  | if length == 1 then .[0].id else error("Rerun the main push CI to refresh the package") end')
+              printf 'run=%s\nartifact=%s\n' "$id" "$artifact" >>"$GITHUB_OUTPUT"
+              exit 0
             fi
+            sleep 10
           done
-          pnpm run verify:package -- --pack-destination "$RUNNER_TEMP/npm-pack"
-          tarballs=("$RUNNER_TEMP"/npm-pack/*.tgz)
-          test "${#tarballs[@]}" -eq 1
-          tarball="${tarballs[0]}"
-          cd "$(dirname "$tarball")"
-          sha256sum "$(basename "$tarball")" >"$(basename "$tarball").sha256"
-
-      - name: Upload exact release artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-package
-          path: |
-            ${{ runner.temp }}/npm-pack/*.tgz
-            ${{ runner.temp }}/npm-pack/*.sha256
-          if-no-files-found: error
-          retention-days: 7
-
-  dry-run:
-    name: npm publish dry run
-    if: ${{ github.event_name == 'workflow_dispatch' }}
-    needs: package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Install Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "26"
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
-
-      - name: Download exact release artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: release-package
-          path: ${{ runner.temp }}/release-package
-
-      - name: Publish dry run
-        run: |
-          tarballs=("$RUNNER_TEMP"/release-package/*.tgz)
-          test "${#tarballs[@]}" -eq 1
-          # npm otherwise rejects a rehearsal when package.json still names the
-          # current published version. This job has no OIDC token or npm auth.
-          npm publish "${tarballs[0]}" --dry-run --force
+          echo "No completed main CI for $GITHUB_SHA" >&2
+          exit 1
 
   publish:
     name: Publish to npm
-    if: ${{ github.event_name == 'push' }}
-    needs: package
+    needs: preflight
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: npm-publishing
     permissions:
       contents: read
+      actions: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "26"
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-
-      - name: Download exact release artifact
+      - &download
         uses: actions/download-artifact@v8
         with:
-          name: release-package
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.preflight.outputs.run }}
+          artifact-ids: ${{ needs.preflight.outputs.artifact }}
+          merge-multiple: true
+          digest-mismatch: error
           path: ${{ runner.temp }}/release-package
-
-      - name: Publish or verify an idempotent rerun
-        run: |
-          tarballs=("$RUNNER_TEMP"/release-package/*.tgz)
-          test "${#tarballs[@]}" -eq 1
-          node scripts/publish-package.mjs --tarball "${tarballs[0]}"
+      - run: node scripts/publish-package.mjs --tarball "$RUNNER_TEMP"/release-package/*.tgz
 
   github-release:
-    name: Create GitHub release
-    if: ${{ github.event_name == 'push' }}
-    needs: publish
+    name: Attest and release the same package
+    needs: [preflight, publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
+      - *checkout
+      - *download
+      - uses: actions/attest-build-provenance@v4
+        if: ${{ !github.event.repository.private }}
         with:
-          fetch-depth: 0
-          persist-credentials: false
+          subject-path: ${{ runner.temp }}/release-package/*.tgz
 
-      - name: Download exact release artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: release-package
-          path: ${{ runner.temp }}/release-package
-
-      - name: Create or update GitHub release
+      - name: Publish notes and verify the release asset
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
+          tarballs=("$RUNNER_TEMP"/release-package/*.tgz)
+          test "${#tarballs[@]}" -eq 1
+          tarball=${tarballs[0]}
+          digest="sha256:$(sha256sum "$tarball" | cut -d' ' -f1)"
           gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
             -f tag_name="$GITHUB_REF_NAME" >"$RUNNER_TEMP/generated-notes.json"
           node scripts/release-notes.mjs "$GITHUB_REF_NAME" "$RUNNER_TEMP/generated-notes.json" >"$RUNNER_TEMP/release-notes.md"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
-          else
-            gh release create "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" "$tarball" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
-          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release-package/* --clobber
+          release=$(gh release view "$GITHUB_REF_NAME" --json assets,isDraft)
+          jq -e --arg name "$(basename "$tarball")" --arg digest "$digest" \
+            '.assets | length == 1 and .[0].name == $name and .[0].digest == $digest' <<<"$release"
+          edit=(gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md")
+          if jq -e '.isDraft' <<<"$release" >/dev/null; then
+            edit+=(--draft=false)
+          fi
+          "${edit[@]}"

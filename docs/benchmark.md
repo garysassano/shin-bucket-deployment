@@ -197,7 +197,7 @@ The latest complete canonical five-repetition run was collected by GitHub Action
 | `tiny-many` | 2048 |              64 | `changed-update`   |   5 |          0.374 / 6.812 |  18.214x |           33.915 / 38.68 |            24 / 266 |
 | `tiny-many` | 2048 |              64 | `pruned-update`    |   5 |          0.467 / 7.803 |  16.709x |          33.474 / 39.481 |            25 / 263 |
 
-The [complete generated report](../benchmarks/ci-report.md) includes quartiles, end-to-end timings, and per-phase deltas. [Provider telemetry](../benchmarks/ci-telemetry.md) contains the sanitized Shin diagnostic tables.
+The [benchmark runbook](../benchmarks/README.md#reports) explains how to reproduce the full comparison and provider telemetry from these measurements.
 
 ![Latest large-few CI benchmark](../benchmarks/snapshots/ci-large-few-1024mib-32.svg)
 
@@ -298,13 +298,13 @@ When a canonical run is published, use its generated report and telemetry files 
 Regenerate the Shin telemetry tables from the JSONL source with:
 
 ```bash
-pnpm benchmark:telemetry-table -- --run-id <uuid> --config <matching-config.json> --scratch-root <external-run-directory>
+pnpm benchmark:telemetry-table -- --run-id <uuid> --config <matching-config.json> --input-file <external-run-directory>/results.jsonl --scratch-root <external-run-directory> --output-file /tmp/telemetry.md
 ```
 
 Generate filtered comparison reports with:
 
 ```bash
-pnpm benchmark:comparison-report -- --run-id <uuid> --config <matching-config.json> --scratch-root <external-run-directory> --asset-profile mixed --lambda-memory-mb 2048 --transfer-max-concurrency 64
+pnpm benchmark:comparison-report -- --run-id <uuid> --config <matching-config.json> --input-file <external-run-directory>/results.jsonl --scratch-root <external-run-directory> --output-file /tmp/comparison.md --asset-profile mixed --lambda-memory-mb 2048 --transfer-max-concurrency 64
 ```
 
 Publication validates every required field, the selected configuration's exact matrix, and the external manifest before emitting a report, telemetry table, or README snapshot; missing, duplicate, dirty, incomplete, or unplanned cells fail publication. Select the configuration that produced the run, which may differ from today's canonical matrix. For local inspection of existing ledgers without the publication manifest, replace `--scratch-root` with `--preview true` and write the output to external scratch. Preview can include incomplete matrices and does not establish acceptance. Tables report `n`, median, Q1, Q3, and IQR.
@@ -325,11 +325,11 @@ Do not commit `.benchmark-runs/` or other raw AWS output. Commit only sanitized 
 
 ## Current Ledger State
 
-The active ledger contains 16 run records and 1,824 samples across ten run UUIDs. This publication adds the form-decoding AFTER run's 240 samples and two run records while preserving all 1,584 existing samples and 14 run records, including its BEFORE baseline and the previous runtime-maintenance and percent-decoding comparisons. The latest measured Shin commit is `681d220488ed729a1bdf886a7c107b876bc9040f`, run `39c2a602-57cb-4370-88d9-9413cb45bf53`. Later verification fixture-cleanup changes at `c352d7b` leave the provider unchanged; deployed release-candidate correctness passed with independent cleanup recorded in [verification](verification.md).
+The active ledger contains the December 2026 comparisons and subsequent imports. The [historical ledgers](../archive/README.md#benchmark-ledgers-through-november-2026) preserve the earlier paired measurements and diagnostic runs. Use `pnpm verify:ledger` after building to see the current record counts.
 
 Older Shin rows, including the `cd8953b` samples from run `62f8ad5d`, are archived because they predate the required deletion retry/throttle telemetry. They are historical evidence, not a second active schema, and missing counters must not be reconstructed. `pnpm build` followed by `pnpm verify:ledger` validates the committed run/sample ledgers; it does not certify a new performance result.
 
-The latest generated report and telemetry above are the current comparison. The older analysis below explains previous decisions only; its percentages, bottleneck interpretations, and sweep outcomes must not be attributed to the current provider or mixed with the latest run into a new comparison.
+The latest canonical comparison is in [Latest CI benchmark](#latest-ci-benchmark). The older analysis below explains previous decisions only; its percentages, bottleneck interpretations, and sweep outcomes must not be attributed to the current provider or mixed with the latest run into a new comparison.
 
 ## Historical Performance Interpretation
 

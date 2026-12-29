@@ -1,8 +1,12 @@
 # Breaking Changes
 
-This file holds authored release notes for `ShinBucketDeployment` changes that break adopters' deployed state or in-repo contracts. During release preparation, rename `## Unreleased` to the exact package version and start a new Unreleased section for later work. The release workflow requires a nonempty section matching the release tag before publication and places that section first under “Upgrade notes” in the GitHub release body, followed by GitHub-generated pull request notes and the full changelog link. Reruns regenerate and replace the complete body; historical authored sections are not included.
+This file holds authored release notes for `ShinBucketDeployment` changes that break adopters' deployed state or in-repo contracts. Run `pnpm release:prepare X.Y.Z` to promote the nonempty `## Unreleased` section and update `package.json` together. The release workflow requires a nonempty section matching the release tag before publication and places that section first under “Upgrade notes” in the GitHub release body, followed by GitHub-generated pull request notes and the full changelog link. Reruns regenerate and replace the complete body; historical authored sections are not included.
 
 ## Unreleased
+
+### GitHub release downloads
+
+The npm tarball is now the only GitHub release asset. Scripts that downloaded the separate `.sha256` file should use the release asset’s `digest` field or verify the tarball with `gh attestation verify <file> --repo garysassano/shin-bucket-deployment`. This change has no effect on deployed resources.
 
 ## 0.18.0
 

@@ -97,6 +97,8 @@ AWS end-to-end verification is opt-in because it creates billable AWS resources 
 
 Do not run AWS verification for documentation, formatting, workflow syntax, local validation, synthesis-only API changes, or refactors whose deployed template/provider behavior is proven unchanged. Record why no AWS run was needed when documenting meaningful verification work.
 
+The manual Deploy smoke workflow defaults to `simple`. Select `core` only when the approved scope covers `simple`, `marker-replacement`, `multipart-archive` and `replacement-safety`. It shares a single arm64 build, runs the groups concurrently and attempts each destroy separately. Check cleanup independently as usual.
+
 Use a targeted group when a change affects a narrow AWS boundary. Examples include:
 
 - S3 object or lifecycle behavior: the directly affected create/update/delete chain

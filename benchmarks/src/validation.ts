@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import type { BenchmarkRunOptions } from "./config";
 import { benchmarkConfigurationSha256, parseBenchmarkRunOptions } from "./config";
 import type { BenchmarkRunRecord, BenchmarkRunSample, BenchmarkSampleRecord } from "./model";
@@ -10,7 +11,7 @@ import {
   selectBenchmarkSamples,
 } from "./model";
 import { createBenchmarkPlan } from "./plan";
-import { assertBenchmarkLedgerMatchesManifest } from "./resume";
+import { assertBenchmarkShardMatchesManifest } from "./resume";
 
 export const CANONICAL_BENCHMARK_CONFIG = "benchmarks/configs/canonical.json";
 
@@ -40,6 +41,8 @@ function selectValidatedRecords(
   const selectedRuns = selectBenchmarkRuns(args.runs, args.runId);
   const selectedSamples = selectBenchmarkSamples(args.samples, args.runId);
   {
+    const runId = selectedRuns[0]?.runId ?? selectedSamples[0]?.runId;
+    if (!runId) throw new Error("A canonical run UUID is required.");
     // Publication binds the ledger to its runner-written resume manifest. Preview
     // rendering is the explicit inspect-without-publishing mode, so it reads the
     // committed JSONL directly; records are still validated either way.
@@ -47,13 +50,12 @@ function selectValidatedRecords(
       if (args.scratchRoot === undefined) {
         throw new Error("Benchmark publication requires the external scratch directory.");
       }
-      assertBenchmarkLedgerMatchesManifest({
-        scratchRoot: args.scratchRoot,
+      const { identity } = assertBenchmarkShardMatchesManifest({
+        manifestFile: join(args.scratchRoot, "benchmark-run-manifest.json"),
         evidenceFile: args.inputFile,
       });
+      if (identity.runId !== runId) throw new Error("Publication manifest run UUID mismatch.");
     }
-    const runId = selectedRuns[0]?.runId ?? selectedSamples[0]?.runId;
-    if (!runId) throw new Error("A canonical run UUID is required.");
     const snapshotDate = selectedRuns[0]?.snapshotDate;
     if (!snapshotDate) throw new Error("A canonical snapshot date is required.");
     const implementations = ["shin", "aws"].filter((implementation) =>

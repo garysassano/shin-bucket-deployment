@@ -1,9 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { parseBenchmarkRunOptions } from "../../benchmarks/src/config";
+import { importResults } from "../../benchmarks/src/import-results";
 import { mergeBenchmarkShards } from "../../benchmarks/src/merge-shards";
 import type { BenchmarkSourceMetadata } from "../../benchmarks/src/metadata";
 import type { BenchmarkRunRecord, BenchmarkSampleRecord } from "../../benchmarks/src/model";
@@ -48,6 +49,56 @@ describe("benchmark repetition shard merge", () => {
     });
     expect(readFileSync(outputFile, "utf8")).toBe(firstResults);
     expect(readFileSync(join(fixture.root, "merged", "runs.jsonl"), "utf8")).toBe(firstRuns);
+  });
+
+  test("imports relocated evidence without rewriting the manifest and rejects drift", () => {
+    const fixture = createShards(5);
+    const scratchRoot = join(fixture.root, "complete");
+    const relocated = join(fixture.root, "download");
+    const output = join(fixture.root, "ledger", "results.jsonl");
+    mergeBenchmarkShards({
+      configFile: fixture.configFile,
+      inputDirectory: fixture.shardsDirectory,
+      outputFile: join(scratchRoot, "results.jsonl"),
+      runId: fixture.runId,
+      scratchRoot,
+    });
+    mkdirSync(relocated);
+    for (const file of ["results.jsonl", "runs.jsonl", "benchmark-run-manifest.json"]) {
+      copyFileSync(join(scratchRoot, file), join(relocated, file));
+    }
+    const manifest = join(relocated, "benchmark-run-manifest.json");
+    const original = readFileSync(manifest, "utf8");
+    expect(() => importResults(relocated, fixture.configFile, true, output)).toThrow(
+      "paired canonical",
+    );
+    importResults(relocated, fixture.configFile, false, output);
+    expect(readFileSync(manifest, "utf8")).toBe(original);
+    const ledger = readFileSync(output, "utf8");
+    expect(ledger.trim().split("\n")).toHaveLength(40);
+    importResults(relocated, fixture.configFile, false, output);
+    expect(readFileSync(output, "utf8")).toBe(ledger);
+    const partial = ledger.slice(ledger.indexOf("\n") + 1);
+    writeFileSync(output, partial);
+    expect(() => importResults(relocated, fixture.configFile, false, output)).toThrow(
+      "different records",
+    );
+    expect(readFileSync(output, "utf8")).toBe(partial);
+    writeFileSync(output, ledger);
+    for (const file of ["results.jsonl", "runs.jsonl"]) {
+      const path = join(relocated, file);
+      const content = readFileSync(path, "utf8");
+      writeFileSync(path, `${content}\n`);
+      expect(() => importResults(relocated, fixture.configFile, false, output)).toThrow(
+        "changed after",
+      );
+      writeFileSync(path, content);
+    }
+    writeFileSync(manifest, original.replace(fixture.runId, randomUUID()));
+    expect(() => importResults(relocated, fixture.configFile, false, output)).toThrow(
+      "identity digest",
+    );
+    expect(readFileSync(output, "utf8")).toBe(ledger);
   });
 
   test("rejects an incomplete set of repetition artifacts", () => {

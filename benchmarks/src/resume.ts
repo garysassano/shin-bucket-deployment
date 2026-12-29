@@ -240,21 +240,8 @@ export function resumeIdentity(
   };
 }
 
-export function assertBenchmarkLedgerMatchesManifest(args: {
-  readonly scratchRoot: string;
-  readonly evidenceFile: string;
-}): void {
-  const manifestFile = join(args.scratchRoot, "benchmark-run-manifest.json");
-  const manifest = assertBenchmarkShardMatchesManifest({
-    manifestFile,
-    evidenceFile: args.evidenceFile,
-  });
-  const evidenceFile = resolve(args.evidenceFile);
-  if (resolve(manifest.evidenceFile) !== evidenceFile) {
-    throw new Error("Benchmark publication evidence destination does not match its manifest.");
-  }
-}
-
+// Active resume sessions also bind the destination path. Completed artifacts
+// travel between machines, so publication checks identity and both ledgers.
 export function assertBenchmarkShardMatchesManifest(args: {
   readonly manifestFile: string;
   readonly evidenceFile: string;

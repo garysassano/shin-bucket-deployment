@@ -9,12 +9,10 @@ on:
         required: true
         type: string
       snapshot_date:
-        description: Fixed UTC evidence date (YYYY-MM-DD)
-        required: true
+        description: UTC evidence date (defaults to today)
         type: string
       run_id:
-        description: Opaque benchmark run UUID
-        required: true
+        description: Benchmark UUID (generated if omitted)
         type: string
       decision_run_id:
         description: Sanitized decision-run label
@@ -22,7 +20,7 @@ on:
         type: string
       comparison_variant:
         description: Sanitized variant label such as before or current
-        required: true
+        default: current
         type: string
       implementations:
         description: Comma-separated implementations (shin or shin,aws)
@@ -44,185 +42,132 @@ on:
         description: Approved wall-clock cap for each repetition
         required: true
         type: number
-      publish_results:
-        description: Publish the complete five-repetition run to main
-        required: true
-        default: true
-        type: boolean
 
 concurrency:
   group: aws-test-account
-  cancel-in-progress: false
+  queue: max
 
 permissions:
-  actions: read
   contents: read
 
 env:
   AWS_REGION: eu-central-1
   AWS_DEFAULT_REGION: eu-central-1
+  CONFIG: ${{ inputs.config }}
+  SOURCE_REF: ${{ inputs.source_ref }}
 
 jobs:
   prepare:
     name: Prepare measured provider
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      MISE_DATA_DIR: /tmp/shin-mise
-      MISE_RUSTUP_HOME: /tmp/shin-mise/rustup
-      CARGO_TARGET_DIR: /tmp/shin-cargo-target
+    outputs:
+      run_id: ${{ steps.identity.outputs.run_id }}
+      snapshot_date: ${{ steps.identity.outputs.snapshot_date }}
     steps:
-      - uses: actions/checkout@v7
+      - &source
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.source_ref }}
           persist-credentials: false
 
       - name: Validate shared inputs
+        id: identity
         env:
-          CONFIG: ${{ inputs.config }}
           IMPLEMENTATIONS: ${{ inputs.implementations }}
-          PUBLISH_RESULTS: ${{ inputs.publish_results }}
           RUN_ID: ${{ inputs.run_id }}
           SNAPSHOT_DATE: ${{ inputs.snapshot_date }}
-          SOURCE_REF: ${{ inputs.source_ref }}
+          CAP: ${{ inputs.max_wall_clock_minutes }}
         run: |
           [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          RUN_ID=${RUN_ID:-$(cat /proc/sys/kernel/random/uuid)}
+          SNAPSHOT_DATE=${SNAPSHOT_DATE:-$(date -u +%F)}
           [[ "$RUN_ID" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]
           [[ "$SNAPSHOT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
           [[ "$IMPLEMENTATIONS" == "shin" || "$IMPLEMENTATIONS" == "shin,aws" ]]
+          [[ "$CAP" =~ ^[1-9][0-9]*$ ]]
           test -f "$CONFIG"
-          if [[ "$PUBLISH_RESULTS" == "true" && "$CONFIG" != "benchmarks/configs/canonical.json" ]]; then
-            echo "publish_results=true is only supported for benchmarks/configs/canonical.json." >&2
-            exit 1
-          fi
+          printf 'run_id=%s\nsnapshot_date=%s\n' "$RUN_ID" "$SNAPSHOT_DATE" >>"$GITHUB_OUTPUT"
 
-      - name: Install pnpm
+      - &pnpm
         uses: pnpm/action-setup@v6
-
-      - name: Install Node.js
+      - &node
         uses: actions/setup-node@v7
         with:
           node-version: "26"
           cache: pnpm
-
-      - name: Setup provider toolchain
-        uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@v5
+        env: &tools-env
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
-          cache: true
-          install_args: rust zig cargo-binstall cargo:cargo-lambda
-
-      - name: Install Rust target
-        run: rustup target add aarch64-unknown-linux-gnu
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+          mise_dir: ${{ runner.temp }}/mise
+          install_args: rust zig cargo-binstall cargo:cargo-lambda mbx
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - uses: jdx/mr-boxington-action@v1
         with:
-          workspaces: rust -> target
-          cache-targets: true
-          cache-workspace-crates: true
-          cache-all-crates: false
-          cache-bin: false
-          key: aws-benchmark-arm64
-
-      - name: Install dependencies
+          working-directory: rust
+          cache-generation: bootstrap-arm64
+          incremental: false
+      - &install
         run: pnpm install --frozen-lockfile
-
       - name: Build exact measured provider once
         env:
-          RUN_ID: ${{ inputs.run_id }}
+          # Share the restored target with the detached measurement worktree.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
         run: |
-          evidence_file="${GITHUB_WORKSPACE%/*}/shin-benchmark-provider/$RUN_ID/results.jsonl"
-          mkdir -p "$(dirname "$evidence_file")"
           pnpm build
-          node scripts/build-bootstrap.mjs \
-            --benchmark \
-            --evidence-output "$evidence_file" \
-            arm64
-          test -s assets/bootstrap-arm64/bootstrap.zip
-          test -s assets/bootstrap-arm64/build-provenance.json
-
-      - name: Upload measured provider
-        uses: actions/upload-artifact@v7
+          node scripts/build-bootstrap.mjs --benchmark --evidence-output "$RUNNER_TEMP/results.jsonl" arm64
+      - uses: actions/upload-artifact@v7
         with:
-          name: benchmark-provider-${{ inputs.run_id }}-${{ github.run_attempt }}
+          name: benchmark-provider
           path: |
             assets/bootstrap-arm64/bootstrap.zip
             assets/bootstrap-arm64/build-provenance.json
           if-no-files-found: error
-          retention-days: 14
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
 
   benchmark:
     name: Repetition ${{ matrix.repetition }}
     needs: prepare
     strategy:
       fail-fast: false
-      max-parallel: 5
       matrix:
         repetition: [1, 2, 3, 4, 5]
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     environment: aws-benchmarks
     permissions:
-      actions: read
       contents: read
       id-token: write
-    env:
-      MISE_DATA_DIR: /tmp/shin-mise
-      MISE_RUSTUP_HOME: /tmp/shin-mise/rustup
-      CARGO_TARGET_DIR: /tmp/shin-cargo-target
     steps:
-      - uses: actions/checkout@v7
+      - *source
+      - run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+      - *pnpm
+      - *node
+      - uses: jdx/mise-action@v5
+        env: *tools-env
         with:
-          ref: ${{ inputs.source_ref }}
-          persist-credentials: false
-
-      - name: Guard measured source
-        env:
-          SOURCE_REF: ${{ inputs.source_ref }}
-        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "26"
-          cache: pnpm
-
-      - name: Setup benchmark toolchain
-        uses: jdx/mise-action@v5
-        with:
-          cache: true
+          mise_dir: ${{ runner.temp }}/mise
           install_args: rust zig cargo-binstall cargo:cargo-lambda
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Download measured provider
-        uses: actions/download-artifact@v8
+      - *install
+      - uses: actions/download-artifact@v8
         with:
-          name: benchmark-provider-${{ inputs.run_id }}-${{ github.run_attempt }}
+          name: benchmark-provider
           path: assets/bootstrap-arm64
 
-      - name: Validate measured provider artifact
+      - name: Prepare repetition evidence paths
         run: |
           test -s assets/bootstrap-arm64/bootstrap.zip
           test -s assets/bootstrap-arm64/build-provenance.json
-
-      - name: Prepare repetition evidence paths
-        env:
-          REPETITION: ${{ matrix.repetition }}
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          evidence_root="${GITHUB_WORKSPACE%/*}/shin-benchmark-evidence/$RUN_ID/repetition-$REPETITION"
+          mkdir -p "$RUNNER_TEMP/evidence/scratch"
           {
-            echo "EVIDENCE_ROOT=$evidence_root"
-            echo "RESULTS_FILE=$evidence_root/results.jsonl"
-            echo "SCRATCH_ROOT=$evidence_root/scratch"
+            echo "EVIDENCE_ROOT=$RUNNER_TEMP/evidence"
+            echo "RESULTS_FILE=$RUNNER_TEMP/evidence/results.jsonl"
+            echo "SCRATCH_ROOT=$RUNNER_TEMP/evidence/scratch"
           } >>"$GITHUB_ENV"
-          mkdir -p "$evidence_root/scratch"
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6
@@ -236,13 +181,12 @@ jobs:
       - name: Run full benchmark repetition
         env:
           COMPARISON_VARIANT: ${{ inputs.comparison_variant }}
-          CONFIG: ${{ inputs.config }}
           DECISION_RUN_ID: ${{ inputs.decision_run_id }}
           IMPLEMENTATIONS: ${{ inputs.implementations }}
           MAX_WALL_CLOCK_MINUTES: ${{ inputs.max_wall_clock_minutes }}
           REPETITION: ${{ matrix.repetition }}
-          RUN_ID: ${{ inputs.run_id }}
-          SNAPSHOT_DATE: ${{ inputs.snapshot_date }}
+          RUN_ID: ${{ needs.prepare.outputs.run_id }}
+          SNAPSHOT_DATE: ${{ needs.prepare.outputs.snapshot_date }}
         run: |
           pnpm benchmark:run-assets -- \
             --config "$CONFIG" \
@@ -277,156 +221,53 @@ jobs:
         if: ${{ always() && env.EVIDENCE_ROOT != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: benchmark-shard-${{ inputs.run_id }}-${{ github.run_attempt }}-r${{ matrix.repetition }}
+          name: benchmark-shard-${{ needs.prepare.outputs.run_id }}-${{ github.run_attempt }}-r${{ matrix.repetition }}
           path: ${{ runner.temp }}/benchmark-shard
           if-no-files-found: ignore
           retention-days: 14
 
   aggregate:
-    name: Validate and aggregate five repetitions
-    needs: benchmark
+    name: Validate and report five repetitions
+    needs: [prepare, benchmark]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
           persist-credentials: false
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
+      - *pnpm
+      - *node
+      - *install
+      - run: pnpm build
+      - uses: actions/download-artifact@v8
         with:
-          node-version: "26"
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build reporting tools
-        run: pnpm build
-
-      - name: Download repetition artifacts
-        uses: actions/download-artifact@v8
-        with:
-          pattern: benchmark-shard-${{ inputs.run_id }}-${{ github.run_attempt }}-r*
+          pattern: benchmark-shard-${{ needs.prepare.outputs.run_id }}-${{ github.run_attempt }}-r*
           path: ${{ runner.temp }}/benchmark-shards
 
-      - name: Prepare aggregate evidence paths
+      - name: Merge, validate and render the complete ledger
         env:
-          RUN_ID: ${{ inputs.run_id }}
+          RUN_ID: ${{ needs.prepare.outputs.run_id }}
+          IMPLEMENTATIONS: ${{ inputs.implementations }}
         run: |
-          evidence_root="${GITHUB_WORKSPACE%/*}/shin-benchmark-evidence/$RUN_ID/complete"
-          {
-            echo "EVIDENCE_ROOT=$evidence_root"
-            echo "RESULTS_FILE=$evidence_root/results.jsonl"
-            echo "SCRATCH_ROOT=$evidence_root/scratch"
-          } >>"$GITHUB_ENV"
-          mkdir -p "$evidence_root/scratch"
-
-      - name: Merge and validate repetition evidence
-        env:
-          CONFIG: ${{ inputs.config }}
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/merge-shards.js \
-            --config "$CONFIG" \
-            --input-directory "$RUNNER_TEMP/benchmark-shards" \
-            --output-file "$RESULTS_FILE" \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT"
-
-      - name: Stage complete benchmark evidence
-        run: |
-          complete="$RUNNER_TEMP/benchmark-complete"
-          mkdir -p "$complete"
-          cp "$RESULTS_FILE" "$complete/results.jsonl"
-          cp "$EVIDENCE_ROOT/runs.jsonl" "$complete/runs.jsonl"
-          cp "$SCRATCH_ROOT/benchmark-run-manifest.json" "$complete/benchmark-run-manifest.json"
-
-      - name: Upload complete benchmark evidence
-        uses: actions/upload-artifact@v7
-        with:
-          name: benchmark-complete-${{ inputs.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/benchmark-complete
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Prepare benchmark report paths
-        env:
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          report_root="$RUNNER_TEMP/benchmark-report-$RUN_ID"
-          echo "REPORT_ROOT=$report_root" >>"$GITHUB_ENV"
-          mkdir -p "$report_root/snapshots"
-          cp "$RESULTS_FILE" "$report_root/results.jsonl"
-          cp "$EVIDENCE_ROOT/runs.jsonl" "$report_root/runs.jsonl"
-
-      - name: Render Actions summary
-        env:
-          CONFIG: ${{ inputs.config }}
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/render/ci-summary.js \
-            --config "$CONFIG" \
-            --input-file "$RESULTS_FILE" \
-            --output-file "$REPORT_ROOT/summary.md" \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT" \
-            --preview false
-          cat "$REPORT_ROOT/summary.md" >>"$GITHUB_STEP_SUMMARY"
-
-      - name: Render comparison report
-        env:
-          CONFIG: ${{ inputs.config }}
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/render/comparison-report.js \
-            --config "$CONFIG" \
-            --input-file "$RESULTS_FILE" \
-            --output-file "$REPORT_ROOT/report.md" \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT" \
-            --preview false
-
-      - name: Render provider telemetry
-        env:
-          CONFIG: ${{ inputs.config }}
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/render/telemetry-table.js \
-            --config "$CONFIG" \
-            --input-file "$RESULTS_FILE" \
-            --output-file "$REPORT_ROOT/telemetry.md" \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT" \
-            --preview false
-
-      - name: Render profile snapshots
-        if: ${{ inputs.implementations == 'shin,aws' && inputs.config == 'benchmarks/configs/canonical.json' }}
-        env:
-          CONFIG: ${{ inputs.config }}
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/render/readme-snapshot.js \
-            --config "$CONFIG" \
-            --input-file "$RESULTS_FILE" \
-            --output-directory "$REPORT_ROOT/snapshots" \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT" \
-            --preview false
+          out="$RUNNER_TEMP/complete"
+          common=(--config "$CONFIG" --run-id "$RUN_ID" --scratch-root "$out")
+          node dist/benchmarks/src/merge-shards.js "${common[@]}" \
+            --input-directory "$RUNNER_TEMP/benchmark-shards" --output-file "$out/results.jsonl"
+          common+=(--input-file "$out/results.jsonl" --preview false)
+          render=dist/benchmarks/src/render
+          node "$render/ci-summary.js" "${common[@]}" --output-file "$out/summary.md"
+          cat "$out/summary.md" >>"$GITHUB_STEP_SUMMARY"
+          node "$render/comparison-report.js" "${common[@]}" --output-file "$out/report.md"
+          node "$render/telemetry-table.js" "${common[@]}" --output-file "$out/telemetry.md"
+          if [[ "$IMPLEMENTATIONS" == "shin,aws" && "$CONFIG" == "benchmarks/configs/canonical.json" ]]; then
+            node "$render/readme-snapshot.js" "${common[@]}" --output-directory "$out/snapshots"
+          fi
 
       - name: Validate benchmark report contents
         env:
-          CONFIG: ${{ inputs.config }}
           IMPLEMENTATIONS: ${{ inputs.implementations }}
         run: |
-          expected=(report.md results.jsonl runs.jsonl summary.md telemetry.md)
+          expected=(benchmark-run-manifest.json report.md results.jsonl runs.jsonl summary.md telemetry.md)
           if [[ "$IMPLEMENTATIONS" == "shin,aws" && "$CONFIG" == "benchmarks/configs/canonical.json" ]]; then
             expected+=(
               snapshots/large-few-1024mib-32.svg
@@ -439,203 +280,13 @@ jobs:
           fi
           diff -u \
             <(printf '%s\n' "${expected[@]}" | sort) \
-            <(find "$REPORT_ROOT" -type f -printf '%P\n' | sort)
-          test -z "$(find "$REPORT_ROOT" -type f -empty -print -quit)"
+            <(find "$RUNNER_TEMP/complete" -type f -printf '%P\n' | sort)
+          test -z "$(find "$RUNNER_TEMP/complete" -type f -empty -print -quit)"
 
-      - name: Upload benchmark report
+      - name: Upload complete benchmark evidence and reports
         uses: actions/upload-artifact@v7
         with:
-          name: benchmark-report-${{ inputs.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.REPORT_ROOT }}
+          name: benchmark-complete-${{ needs.prepare.outputs.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/complete
           if-no-files-found: error
           retention-days: 14
-
-  publish:
-    name: Publish complete benchmark
-    if: ${{ inputs.implementations == 'shin,aws' && inputs.publish_results && inputs.config == 'benchmarks/configs/canonical.json' }}
-    needs: aggregate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      actions: read
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Guard reporting revision and measured source
-        env:
-          REPORTING_REF: ${{ github.sha }}
-          SOURCE_REF: ${{ inputs.source_ref }}
-        run: |
-          [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$REPORTING_REF" =~ ^[0-9a-f]{40}$ ]]
-          git fetch --no-tags origin main
-          test "$(git rev-parse HEAD)" = "$REPORTING_REF"
-          test "$(git rev-parse origin/main)" = "$REPORTING_REF"
-          git cat-file -e "$SOURCE_REF^{commit}"
-          git merge-base --is-ancestor "$SOURCE_REF" "$REPORTING_REF"
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "26"
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Download complete benchmark evidence
-        uses: actions/download-artifact@v8
-        with:
-          name: benchmark-complete-${{ inputs.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/benchmark-complete
-
-      - name: Restore publication evidence paths
-        env:
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          # Must match the aggregate job's path: its manifest records the
-          # absolute evidence file, and publish-results rejects any other.
-          evidence_root="${GITHUB_WORKSPACE%/*}/shin-benchmark-evidence/$RUN_ID/complete"
-          {
-            echo "EVIDENCE_ROOT=$evidence_root"
-            echo "RESULTS_FILE=$evidence_root/results.jsonl"
-            echo "SCRATCH_ROOT=$evidence_root/scratch"
-          } >>"$GITHUB_ENV"
-          mkdir -p "$evidence_root/scratch"
-          cp "$RUNNER_TEMP/benchmark-complete/results.jsonl" "$evidence_root/results.jsonl"
-          cp "$RUNNER_TEMP/benchmark-complete/runs.jsonl" "$evidence_root/runs.jsonl"
-          cp "$RUNNER_TEMP/benchmark-complete/benchmark-run-manifest.json" "$evidence_root/scratch/benchmark-run-manifest.json"
-
-      - name: Build reporting tools
-        run: pnpm build
-
-      - name: Merge validated structured evidence
-        env:
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/publish-results.js \
-            --config benchmarks/configs/canonical.json \
-            --input-file "$RESULTS_FILE" \
-            --output-file benchmarks/results.jsonl \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT"
-
-      - name: Render committed comparison report
-        env:
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/render/comparison-report.js \
-            --config benchmarks/configs/canonical.json \
-            --input-file "$RESULTS_FILE" \
-            --output-file benchmarks/ci-report.md \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT"
-
-      - name: Render committed provider telemetry
-        env:
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/render/telemetry-table.js \
-            --config benchmarks/configs/canonical.json \
-            --input-file "$RESULTS_FILE" \
-            --output-file benchmarks/ci-telemetry.md \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT"
-
-      - name: Render committed profile snapshots
-        env:
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/render/readme-snapshot.js \
-            --config benchmarks/configs/canonical.json \
-            --input-file "$RESULTS_FILE" \
-            --output-directory benchmarks/snapshots \
-            --filename-prefix ci- \
-            --manifest-file benchmarks/snapshots/manifest.json \
-            --manifest-mode replace \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT"
-          node dist/benchmarks/src/render/readme-snapshot.js \
-            --config benchmarks/configs/canonical.json \
-            --input-file "$RESULTS_FILE" \
-            --output-directory benchmarks/snapshots \
-            --lambda-memory-mb 2048 \
-            --transfer-max-concurrency 64 \
-            --manifest-file benchmarks/snapshots/manifest.json \
-            --manifest-mode merge \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT"
-
-      - name: Update generated benchmark documentation
-        env:
-          RUN_ID: ${{ inputs.run_id }}
-        run: |
-          node dist/benchmarks/src/render/update-ci-docs.js \
-            --config benchmarks/configs/canonical.json \
-            --input-file "$RESULTS_FILE" \
-            --run-id "$RUN_ID" \
-            --scratch-root "$SCRATCH_ROOT" \
-            --docs-file docs/benchmark.md \
-            --benchmark-readme benchmarks/README.md
-
-      - name: Format generated markdown
-        run: pnpm exec biome format --write benchmarks/ci-report.md benchmarks/ci-telemetry.md benchmarks/README.md docs/benchmark.md
-
-      - name: Verify published benchmark snapshots
-        run: pnpm exec vitest run test/benchmarks/readme-snapshot.test.ts test/benchmarks/assets.test.ts
-
-      - name: Validate publication diff
-        run: |
-          test -s benchmarks/ci-report.md
-          test -s benchmarks/ci-telemetry.md
-          test -s benchmarks/runs.jsonl
-          test -s benchmarks/snapshots/ci-large-few-1024mib-32.svg
-          test -s benchmarks/snapshots/ci-large-few-2048mib-64.svg
-          test -s benchmarks/snapshots/ci-mixed-1024mib-32.svg
-          test -s benchmarks/snapshots/ci-mixed-2048mib-64.svg
-          test -s benchmarks/snapshots/ci-tiny-many-1024mib-32.svg
-          test -s benchmarks/snapshots/ci-tiny-many-2048mib-64.svg
-          test -s benchmarks/snapshots/large-few-2048mib-64.svg
-          test -s benchmarks/snapshots/mixed-2048mib-64.svg
-          test -s benchmarks/snapshots/tiny-many-2048mib-64.svg
-          test -s benchmarks/snapshots/manifest.json
-          git add \
-            benchmarks/results.jsonl \
-            benchmarks/runs.jsonl \
-            benchmarks/ci-report.md \
-            benchmarks/ci-telemetry.md \
-            benchmarks/snapshots/ci-large-few-1024mib-32.svg \
-            benchmarks/snapshots/ci-large-few-2048mib-64.svg \
-            benchmarks/snapshots/ci-mixed-1024mib-32.svg \
-            benchmarks/snapshots/ci-mixed-2048mib-64.svg \
-            benchmarks/snapshots/ci-tiny-many-1024mib-32.svg \
-            benchmarks/snapshots/ci-tiny-many-2048mib-64.svg \
-            benchmarks/snapshots/large-few-2048mib-64.svg \
-            benchmarks/snapshots/mixed-2048mib-64.svg \
-            benchmarks/snapshots/tiny-many-2048mib-64.svg \
-            benchmarks/snapshots/manifest.json \
-            benchmarks/README.md \
-            docs/benchmark.md
-          git diff --cached --check
-          git diff --check
-          unexpected="$(git status --porcelain --untracked-files=all | sed -E 's/^.. //;' | rg -v '^(benchmarks/results\.jsonl|benchmarks/runs\.jsonl|benchmarks/ci-report\.md|benchmarks/ci-telemetry\.md|benchmarks/snapshots/(ci-(large-few|mixed|tiny-many)-(1024mib-32|2048mib-64)|(large-few|mixed|tiny-many)-2048mib-64)\.svg|benchmarks/snapshots/manifest\.json|benchmarks/README\.md|docs/benchmark\.md)$' || true)"
-          test -z "$unexpected"
-
-      - name: Commit and push benchmark publication
-        env:
-          REPORTING_REF: ${{ github.sha }}
-          SNAPSHOT_DATE: ${{ inputs.snapshot_date }}
-        run: |
-          git fetch --no-tags origin main
-          test "$(git rev-parse origin/main)" = "$REPORTING_REF"
-          git config user.name github-actions[bot]
-          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git commit -m "docs: publish benchmark $SNAPSHOT_DATE [skip ci]"
-          git push origin HEAD:main

@@ -249,7 +249,9 @@ describe("benchmark assets", () => {
     })
       .trim()
       .split("\n")
-      .filter((path) => path.length > 0 && !path.startsWith("archive/"));
+      .filter(
+        (path) => path && !path.startsWith("archive/") && existsSync(join(repositoryRoot, path)),
+      );
     const markdownReferences = trackedMarkdown.flatMap((path) =>
       [...readFileSync(join(repositoryRoot, path), "utf8").matchAll(/snapshots\/([^\s)>]+\.svg)/g)]
         .map((match) => match[1])

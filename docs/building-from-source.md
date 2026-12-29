@@ -42,6 +42,14 @@ The aggregate check covers TypeScript build, package output, strict type checkin
 
 The check starts with `pnpm verify:bootstrap-assets` and stops before the longer gates when either required archive or its `build-provenance.json` is missing. Run `pnpm build:bootstrap` to prepare both architectures.
 
+CI also compares declarations, exports and synthesized assemblies with the PR base for titles starting with `refactor(` or `refactor:` and for PRs carrying `verify-contract` when opened, reopened or synchronized. Run `pnpm verify:typescript-contract -- --baseline-ref origin/main` for the same strict comparison locally.
+
+## Prepare a release
+
+Write upgrade notes under Unreleased in [breaking changes](breaking-changes.md), then run `pnpm release:prepare X.Y.Z`. Review the two changed files. Refresh [correctness](verification.md) and [performance](benchmark.md) evidence when the changed behavior warrants it. A version bump alone needs no AWS run.
+
+After the release PR merges and main CI succeeds, tag the exact tested commit. Tag pushes select the main package for that SHA. If its 14-day retention expires, rerun the original main push workflow before retrying the release. A manual Release run only rehearses publication, even when targeting a tag.
+
 ## Compile a local provider from a CDK app
 
 The construct uses the prebuilt provider by default. If the archive for the selected architecture is missing, synthesis fails with `ShinBucketDeploymentPrebuiltProviderArchiveMissing`: run `pnpm build:bootstrap` in a source checkout, or explicitly select `providerLambda.localBuild` to compile during CDK asset bundling. A missing archive never starts compilation implicitly.

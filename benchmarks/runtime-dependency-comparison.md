@@ -233,4 +233,4 @@ Control-adjusted Δ = ((Shin after / Shin before) / (AWS after / AWS before) −
 - The run provider architecture bounds the conclusion; the arm64 Shin matrix establishes no x86 provider performance result. The profiles do not isolate CRC from compression safety assertions, signing state, callback changes or other bundled dependency changes.
 - Complete validated ledgers do not prove deployed CloudFormation replacement correctness. That verification remains separate from this measured maintenance decision.
 
-The [latest provider telemetry](ci-telemetry.md) reports the AFTER run. Both complete sample sets, including all original provider summaries, remain in [results.jsonl](results.jsonl), with their matching identities in [runs.jsonl](runs.jsonl). The [benchmark page](../docs/benchmark.md#runtime-dependency-maintenance-decision) explains the main phase-level changes and the decision.
+The [historical ledgers](../archive/README.md#benchmark-ledgers-through-november-2026) preserve the original measurements and provider summaries. See the [benchmark page](../docs/benchmark.md) for the decision.

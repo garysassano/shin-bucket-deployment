@@ -38,3 +38,14 @@ Current evidence lives in `docs/benchmark.md`, `benchmarks/`, and `docs/verifica
 | `benchmarks/runs-pre-delete-retry-telemetry.jsonl`                                                                       | 3 shin run records                                                                      | Same supersession as the shin result rows above.                                                                                                                                                                                                                                                                                                                  |
 | `benchmarks/ci-report-pre-delete-retry-telemetry.md`, `benchmarks/ci-telemetry-pre-delete-retry-telemetry.md`            | Generated report and telemetry from the archived Shin rows and their paired AWS rows    | Their Shin source rows no longer satisfy the active provider-summary contract.                                                                                                                                                                                                                                                                                    |
 | `benchmarks/snapshots/*-pre-delete-retry-telemetry.svg`, `benchmarks/snapshots/manifest-pre-delete-retry-telemetry.json` | Nine generated snapshot SVGs and their manifest                                         | Every snapshot was bound to the superseded paired run, so the generated publication artifacts moved with its Shin rows.                                                                                                                                                                                                                                           |
+
+## Benchmark ledgers through November 2026
+
+[Samples](benchmarks/results-through-2026-11.jsonl.gz) and [run records](benchmarks/runs-through-2026-11.jsonl.gz) preserve 2,304 sample rows and 20 run records for 12 historical run IDs from the 0.18.0 checkout. Each line is preserved byte for byte. Extract both files together into scratch to inspect an earlier decision.
+
+```bash
+dir=$(mktemp -d)
+for name in results runs; do
+  gzip -dc "archive/benchmarks/$name-through-2026-11.jsonl.gz" >"$dir/$name.jsonl"
+done
+```

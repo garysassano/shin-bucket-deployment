@@ -434,6 +434,18 @@ function verifyTarball(tarball, workDir) {
     packedPackageJson.repository.url.includes("github.com/garysassano/shin-bucket-deployment"),
     "Packed package metadata does not point at the current repository.",
   );
+  assert(
+    packedPackageJson.main === "lib/index.js" && packedPackageJson.types === "lib/index.d.ts",
+    "Packed package has unexpected entrypoints.",
+  );
+  assert(
+    JSON.stringify(packedPackageJson.exports) ===
+      JSON.stringify({
+        ".": { types: "./lib/index.d.ts", default: "./lib/index.js" },
+        "./package.json": "./package.json",
+      }),
+    "Packed package has unexpected exports.",
+  );
   assert(packedPackageJson.engines.node === ">=22.0.0", "Packed package has wrong Node engine.");
   assert(
     !("dependencies" in packedPackageJson),

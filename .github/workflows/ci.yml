@@ -6,17 +6,232 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
+# Keep a promotable result for every main commit, even on rapid pushes.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  checks:
-    name: Required checks
-    permissions:
-      contents: read
-    uses: ./.github/workflows/checks.yml
+  node:
+    name: TypeScript, unit tests and npm audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The PR merge commit and its parents include the comparison base.
+          fetch-depth: 2
+      - &pnpm
+        uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: pnpm
+      - &install
+        run: pnpm install --frozen-lockfile
+      - run: pnpm build && pnpm build:package
+      - parallel:
+          - run: pnpm typecheck
+          - run: pnpm lint
+          - run: pnpm test:ci
+          - run: pnpm npm:audit
+          - run: pnpm verify:wire-contract && node scripts/generate-benchmark-config-schema.mjs --check && pnpm verify:ledger
+
+      # A refactor promises unchanged assemblies and declarations. Feature
+      # changes use the current-tree tests and synthesis below.
+      - name: Compare refactor to the PR base
+        if: github.event_name == 'pull_request' && (startsWith(github.event.pull_request.title, 'refactor(') || startsWith(github.event.pull_request.title, 'refactor:') || contains(github.event.pull_request.labels.*.name, 'verify-contract'))
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/verify-typescript-refactor.mjs --baseline-ref "$BASE_SHA"
+
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_WARNINGS: deny
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        env: &rust-env
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          mise_dir: ${{ runner.temp }}/mise
+          install_args: rust mbx
+      - uses: jdx/mr-boxington-action@v1
+        with:
+          working-directory: rust
+          cache-generation: tests
+      - parallel:
+          - run: cargo fmt --manifest-path rust/Cargo.toml --all --check
+          - run: bash scripts/check-deflate-features.sh
+          - run: mbx clippy --locked --all-targets --all-features -- -D warnings
+            working-directory: rust
+      - run: mbx test --locked --all-features
+        working-directory: rust
+      - name: Validate transfer benchmark fixtures
+        working-directory: rust
+        run: mbx test --locked --bench transfer_preparation --features bench-internals -- --check-fixtures
+
+  quality:
+    name: Workflow, TOML and Cargo audits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: github/gh-actions-lock@verify/v0.5.1
+      - uses: jdx/mise-action@v5
+        env: *rust-env
+        with:
+          mise_dir: ${{ runner.temp }}/mise
+          install_args: arbitre ripgrep taplo rust cargo-binstall aqua:rustsec/rustsec/cargo-audit cargo:cargo-deny
+      - parallel:
+          - run: cargo audit --file rust/Cargo.lock
+          - run: cargo deny --manifest-path rust/Cargo.toml check
+          - run: arbitre
+          - name: Verify major-version action references
+            run: |
+              if rg --pcre2 '^\s*(?:-\s*)?uses:\s+(?!\./)(?!github/gh-actions-lock@verify/v[0-9]+\.[0-9]+\.[0-9]+(?:\s|$))[^@\s]+@(?!v(?:0|[1-9][0-9]*)(?:\s|$))' .github/workflows; then
+                echo "Every external action must be referenced by a major version tag, for example @v4 (except github/gh-actions-lock@verify/vX.Y.Z)." >&2
+                echo "Branch refs, commit SHAs, and pinned patch versions such as @v4.1.2 are rejected." >&2
+                exit 1
+              fi
+          - name: Check TOML formatting
+            run: taplo fmt --check mise.toml rust/Cargo.toml rust/deny.toml
+
+  bootstrap:
+    name: Bootstrap (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - *checkout
+      - uses: jdx/mise-action@v5
+        env: *rust-env
+        with:
+          mise_dir: ${{ runner.temp }}/mise
+          install_args: node rust zig cargo-binstall cargo:cargo-lambda mbx
+      - run: rustup target add ${{ matrix.target }}
+      # cargo-lambda drives Cargo directly. Restore its target tree, with
+      # separate restore prefixes for each target and no incremental state.
+      - uses: jdx/mr-boxington-action@v1
+        with:
+          working-directory: rust
+          cache-generation: bootstrap-${{ matrix.arch }}
+          incremental: false
+      - run: node scripts/build-bootstrap.mjs ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bootstrap-${{ matrix.arch }}
+          path: |
+            assets/bootstrap-${{ matrix.arch }}/bootstrap.zip
+            assets/bootstrap-${{ matrix.arch }}/build-provenance.json
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  verify:
+    name: Package, synthesis and provider smoke
+    needs: bootstrap
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *pnpm
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          package-manager-cache: false
+      - *install
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bootstrap-*
+          path: assets
+      - run: pnpm verify:bootstrap-assets && pnpm build
+      - name: Extract the x86_64 bootstrap
+        run: |
+          unzip -p assets/bootstrap-x86_64/bootstrap.zip bootstrap > "$RUNNER_TEMP/bootstrap"
+          chmod +x "$RUNNER_TEMP/bootstrap"
+      - parallel:
+          - name: Download RustFS S3 mock
+            # Pinned GA release and upstream archive checksum. This exact binary
+            # passed the provider's Create, Update, and Delete lifecycle smoke.
+            env:
+              RUSTFS_RELEASE: 1.0.0
+              RUSTFS_ARCHIVE_SHA256: 2d5059501745682664c3d345b22274b66079c952fbec7e1ce66980ef4515cd42
+            run: |
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/rustfs.zip" \
+                "https://github.com/rustfs/rustfs/releases/download/${RUSTFS_RELEASE}/rustfs-linux-x86_64-gnu-v${RUSTFS_RELEASE}.zip"
+              echo "${RUSTFS_ARCHIVE_SHA256}  ${RUNNER_TEMP}/rustfs.zip" | sha256sum -c -
+              unzip -p "$RUNNER_TEMP/rustfs.zip" rustfs > "$RUNNER_TEMP/rustfs"
+              chmod +x "$RUNNER_TEMP/rustfs"
+              "$RUNNER_TEMP/rustfs" --version
+          - name: Download Lambda Runtime Interface Emulator
+            # Upstream publishes no checksum asset, so the release is pinned and the
+            # digest below was recorded from the pinned download. Bump both together.
+            env:
+              AWS_LAMBDA_RIE_RELEASE: v1.36
+              AWS_LAMBDA_RIE_SHA256: ba57f2683260127135ad5ba9bafea141f90492143cbaeb9312cde6dae8d1c08e
+            run: |
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/aws-lambda-rie" \
+                "https://github.com/aws/aws-lambda-runtime-interface-emulator/releases/download/${AWS_LAMBDA_RIE_RELEASE}/aws-lambda-rie"
+              echo "${AWS_LAMBDA_RIE_SHA256}  ${RUNNER_TEMP}/aws-lambda-rie" | sha256sum -c -
+              chmod +x "$RUNNER_TEMP/aws-lambda-rie"
+          - name: Pack and verify both consumer peer sets
+            run: node scripts/verify-package.mjs --pack-destination "$RUNNER_TEMP/npm-pack"
+          - name: Synthesize verification and benchmark applications
+            run: node dist/scenarios/runner.js verify synth && pnpm benchmark:synth:built
+
+      - parallel:
+          - name: Run real x86_64 binary against the S3 mock
+            run: node scripts/smoke-provider.mjs
+            env:
+              RUSTFS_BIN: ${{ runner.temp }}/rustfs
+              RIE_BIN: ${{ runner.temp }}/aws-lambda-rie
+              PROVIDER_BIN: ${{ runner.temp }}/bootstrap
+          - name: Rehearse npm publication without credentials
+            run: npm publish "$RUNNER_TEMP"/npm-pack/*.tgz --dry-run --force --ignore-scripts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: consumer-package
+          path: ${{ runner.temp }}/npm-pack/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: ${{ github.event_name == 'push' && 14 || 1 }}
+
+  package-node22:
+    name: Package consumer (Node 22)
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          check-latest: true
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: consumer-package
+          path: ${{ runner.temp }}/npm-pack
+      - run: node scripts/verify-package.mjs --tarball "$RUNNER_TEMP"/npm-pack/*.tgz

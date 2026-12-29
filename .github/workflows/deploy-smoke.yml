@@ -1,19 +1,11 @@
 name: Deploy smoke
 
-# Manual only, by deliberate decision. A standing per-merge deploy gate was
-# considered and rejected: its cost (a real deploy plus destroy and a full Rust
-# cross-compile on every merge to main) is not justified while merges are
-# low-frequency and agent-supervised. Dispatch this after merging a change that
-# touches deployed behaviour — the provider Rust, the construct's synthesis of
-# the provider, or its IAM — and skip it for docs, CI, and benchmark tooling.
-#
-# This catches the class where CI is green while every deployment is broken,
-# because CI checks synthesis and unit tests but never deploys the provider.
+# Manual and billable. Select the smallest group that covers the change.
 on:
   workflow_dispatch:
     inputs:
       group:
-        description: Verification group to deploy and destroy
+        description: Verification group to deploy and destroy (core runs four groups)
         type: choice
         default: simple
         options:
@@ -22,93 +14,69 @@ on:
           - large-archive
           - multipart-archive
           - replacement-safety
+          - core
 
 permissions:
   contents: read
 
-# Two dispatches of the same group deploy and destroy identically named
-# stacks against the shared test account, so serialize per group. Queue
-# instead of cancelling: cancellation gives the job only a short grace period,
-# so the `if: always()` Destroy step below may be cut short partway through or
-# not complete at all, leaving billable resources behind for a stack nothing
-# is going to clean up.
+# Core overlaps the individual stack names. Avoid interrupting cleanup or
+# adding test-account traffic to a concurrent benchmark.
 concurrency:
-  group: deploy-smoke-${{ inputs.group }}
-  cancel-in-progress: false
-
-env:
-  AWS_REGION: eu-central-1
-  AWS_DEFAULT_REGION: eu-central-1
+  group: aws-test-account
+  queue: max
 
 jobs:
   deploy-smoke:
     name: Deploy smoke (${{ inputs.group }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    # The existing benchmark OIDC role's trust is bound to this environment, so
-    # the job runs here rather than widening that trust. No new IAM is needed:
-    # `pnpm verify deploy` uses the CDK bootstrap roles the role already
-    # assumes, and the SDK assertions read the bucket through the resource
-    # policy the deployed stack grants to the caller's own ARN.
     environment: aws-benchmarks
     permissions:
       contents: read
       id-token: write
     env:
-      MISE_DATA_DIR: /tmp/shin-mise
-      MISE_RUSTUP_HOME: /tmp/shin-mise/rustup
-      CARGO_TARGET_DIR: /tmp/shin-cargo-target
+      AWS_REGION: eu-central-1
+      AWS_DEFAULT_REGION: eu-central-1
+      SMOKE_GROUPS: ${{ inputs.group == 'core' && 'simple,marker-replacement,multipart-archive,replacement-safety' || inputs.group }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: "26"
           cache: pnpm
-
-      # The provider toolchain is not optional here: prebuild cross-compiles the
-      # archive, and the F-7 freshness gate re-derives the toolchain digests at
-      # deploy time and refuses a stale archive.
-      - name: Setup provider toolchain
-        uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
-          cache: true
-          install_args: rust zig cargo-binstall cargo:cargo-lambda
-
-      - name: Install Rust target
-        run: rustup target add aarch64-unknown-linux-gnu
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+          mise_dir: ${{ runner.temp }}/mise
+          install_args: rust zig cargo-binstall cargo:cargo-lambda mbx
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - uses: jdx/mr-boxington-action@v1
         with:
-          workspaces: rust -> target
-          cache-targets: true
-          cache-workspace-crates: true
-          cache-all-crates: false
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6
+          working-directory: rust
+          cache-generation: bootstrap-arm64
+          incremental: false
+      - run: pnpm install --frozen-lockfile && pnpm build && pnpm build:bootstrap arm64
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_BENCHMARKS_ROLE_ARN }}
+          mask-aws-account-id: true
           aws-region: ${{ env.AWS_REGION }}
-
-      - name: Build arm64 provider archive
-        run: pnpm build:bootstrap arm64
-
       - name: Deploy
-        run: pnpm verify deploy "${{ inputs.group }}"
+        id: deploy
+        run: node dist/scenarios/runner.js verify deploy --groups "$SMOKE_GROUPS" --concurrency 4
 
-      # Always destroy, including when the deploy failed part way: a partial
-      # stack still holds billable resources.
-      - name: Destroy
-        if: always()
-        run: pnpm verify destroy "${{ inputs.group }}"
+      # The scenario runner stops on first failure. Give each destroy its
+      # own invocation so a failed cleanup cannot strand the other stacks.
+      - name: Destroy every selected group
+        if: always() && steps.deploy.outcome != 'skipped'
+        run: |
+          IFS=, read -ra groups <<<"$SMOKE_GROUPS"
+          status=0
+          for group in "${groups[@]}"; do
+            node dist/scenarios/runner.js verify destroy "$group" || status=1
+          done
+          exit "$status"
