@@ -2198,7 +2198,7 @@ fn test_copy_plan(destination_precondition: Option<DestinationWritePrecondition>
 }
 
 /// Pins the `x-amz-copy-source` encoding for the two characters that a
-/// form-encoding fixup would have mattered for. `urlencoding::encode` emits `%20`
+/// form-encoding fixup would have mattered for. `uri_encode(..., true)` emits `%20`
 /// for a space and `%2B` for a literal `+`, never a bare `+`, so no post-encode
 /// `+`-to-`%20` replacement is needed. A regression to a form encoder would send
 /// `a+b` for `a b` and S3 would resolve a different source key.

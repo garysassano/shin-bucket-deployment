@@ -107,12 +107,6 @@ pub(crate) struct ListObjectsV2Output {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DeleteObjectTarget<'a> {
-    pub(crate) key: &'a str,
-    pub(crate) etag: Option<&'a str>,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct DeleteErrorEntry {
     pub(crate) key: Option<String>,
     pub(crate) code: Option<String>,
@@ -594,22 +588,16 @@ impl S3Client {
     pub(crate) async fn delete_objects(
         &self,
         bucket: &str,
-        objects: &[DeleteObjectTarget<'_>],
+        keys: &[&str],
     ) -> Result<DeleteObjectsOutput, AwsError> {
-        let mut xml = String::with_capacity(objects.len() * 64 + 96);
+        let mut xml = String::with_capacity(keys.len() * 64 + 96);
         xml.push_str(
             "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet>",
         );
-        for object in objects {
+        for key in keys {
             xml.push_str("<Object><Key>");
-            push_xml_escaped(&mut xml, object.key);
-            xml.push_str("</Key>");
-            if let Some(etag) = object.etag {
-                xml.push_str("<ETag>");
-                push_xml_escaped(&mut xml, etag);
-                xml.push_str("</ETag>");
-            }
-            xml.push_str("</Object>");
+            push_xml_escaped(&mut xml, key);
+            xml.push_str("</Key></Object>");
         }
         xml.push_str("</Delete>");
         let body_bytes = Bytes::from(xml);
@@ -646,23 +634,14 @@ impl S3Client {
     /// Single-object delete used as a fallback for keys containing XML 1.0 illegal
     /// control characters (which S3's batch `DeleteObjects` XML parser rejects with
     /// `400 MalformedXML`).
-    pub(crate) async fn delete_object(
-        &self,
-        bucket: &str,
-        key: &str,
-        if_match: Option<&str>,
-    ) -> Result<(), AwsError> {
-        let mut headers = HeaderMap::new();
-        if let Some(etag) = if_match {
-            headers.insert(IF_MATCH, header_value("if-match", etag)?);
-        }
+    pub(crate) async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), AwsError> {
         let response = self
             .send_signed(
                 Method::DELETE,
                 bucket,
                 Some(key),
                 &[],
-                headers,
+                HeaderMap::new(),
                 EMPTY_SHA256_HEX,
                 HttpBody::empty(),
             )

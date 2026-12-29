@@ -9,8 +9,7 @@ use tracing::warn;
 
 use crate::aws::AwsError;
 use crate::aws::s3::{
-    DeleteErrorEntry, DeleteObjectTarget, ListObjectsV2Output,
-    contains_xml_1_0_illegal_control_char,
+    DeleteErrorEntry, ListObjectsV2Output, contains_xml_1_0_illegal_control_char,
 };
 use crate::deployment::{DeploymentManifest, DeploymentRequest, Filters, PutObjectRetryOptions};
 use crate::diagnostics::DeploymentStats;
@@ -1091,7 +1090,7 @@ async fn delete_single_key(
         if let Some(stats) = stats {
             stats.record_delete_sdk_call(1);
         }
-        match state.destination_s3.delete_object(bucket, key, None).await {
+        match state.destination_s3.delete_object(bucket, key).await {
             Ok(()) => {
                 if let Some(stats) = stats {
                     stats.record_delete_response(1, 0);
@@ -1170,12 +1169,7 @@ async fn delete_key_chunk(
         if let Some(stats) = stats {
             stats.record_delete_sdk_call(requested as u64);
         }
-        let objects: Vec<DeleteObjectTarget<'_>> = pending
-            .iter()
-            .map(|key| DeleteObjectTarget { key, etag: None })
-            .collect();
-
-        let response = state.destination_s3.delete_objects(bucket, &objects).await;
+        let response = state.destination_s3.delete_objects(bucket, &pending).await;
 
         match response {
             Ok(response) => {

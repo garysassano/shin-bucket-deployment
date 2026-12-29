@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 use crate::aws::S3Client;
 use crate::aws::s3::CopyObjectInput;
+use crate::aws::sigv4::uri_encode;
 use crate::deployment::{DeploymentRequest, PutObjectRetryOptions};
 use crate::diagnostics::DeploymentStats;
 use crate::state::AppState;
@@ -112,13 +113,13 @@ pub(super) async fn copy_source_object(
     context: CopyContext<'_>,
     plan: &CopyPlan,
 ) -> Result<CopyOutcome> {
-    // `urlencoding::encode` percent-encodes every byte outside the unreserved set, so
-    // a space becomes `%20` and a literal `+` becomes `%2B`. It never emits a bare `+`,
-    // which is why no form-encoding fixup is applied here.
+    // `uri_encode(..., true)` percent-encodes every byte outside the RFC 3986 unreserved
+    // set, so a space becomes `%20` and a literal `+` becomes `%2B`. It never emits a
+    // bare `+`, which is why no form-encoding fixup is applied here.
     let copy_source = format!(
         "{}/{}",
         plan.source_bucket,
-        urlencoding::encode(&plan.source_key)
+        uri_encode(&plan.source_key, true)
     );
     let reconciliation_identity = copy_reconciliation_identity(context.destination_bucket, plan);
 
