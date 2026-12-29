@@ -20,7 +20,7 @@ import type {
 } from "./types";
 
 const DEFAULT_VERIFY_CONCURRENCY = 4;
-const DEFAULT_VERIFY_SYNTH_CONCURRENCY = 1;
+const DEFAULT_VERIFY_SYNTH_CONCURRENCY = 4;
 
 export function createScenarioPlan(
   args: ParsedArgs & { readonly action: RunnableScenarioAction },
@@ -57,7 +57,9 @@ export function scenarioCdkArgs(repositoryRoot: string, run: ScenarioRun): strin
     "--output",
     cdkOutputDir(repositoryRoot, run.mode, run.name),
   ];
-  if (run.action === "deploy") {
+  if (run.action === "synth") {
+    args.push("--quiet");
+  } else if (run.action === "deploy") {
     args.push("--require-approval", "never");
   } else if (run.action === "destroy") {
     args.push("--force");
