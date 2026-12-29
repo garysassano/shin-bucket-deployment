@@ -13,6 +13,7 @@ export const BENCHMARK_ASSET_PROFILES = [
   "tiny-many",
   "mixed",
   "large-few",
+  "multipart-large",
   "marker-heavy",
   "multi-source-prune",
   "uncataloged",

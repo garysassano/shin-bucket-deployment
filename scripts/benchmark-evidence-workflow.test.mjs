@@ -19,6 +19,23 @@ test("failed repetition artifact steps run after failure without requiring absen
   assert.match(upload, /if-no-files-found: ignore/);
 });
 
+test("non-canonical benchmark configs stay opt-in and cannot publish over canonical evidence", () => {
+  assert.match(workflow, /default: benchmarks\/configs\/canonical\.json/);
+  assert.match(workflow, /- benchmarks\/configs\/multipart-large-2048-64\.json/);
+  assert.match(
+    workflow,
+    /if \[\[ "\$PUBLISH_RESULTS" == "true" && "\$CONFIG" != "benchmarks\/configs\/canonical\.json" \]\]; then/,
+  );
+  assert.match(
+    workflow,
+    /if: \$\{\{ inputs\.implementations == 'shin,aws' && inputs\.config == 'benchmarks\/configs\/canonical\.json' \}\}/,
+  );
+  assert.match(
+    workflow,
+    /if: \$\{\{ inputs\.implementations == 'shin,aws' && inputs\.publish_results && inputs\.config == 'benchmarks\/configs\/canonical\.json' \}\}/,
+  );
+});
+
 for (const files of [
   [],
   ["benchmark-run-manifest.json"],

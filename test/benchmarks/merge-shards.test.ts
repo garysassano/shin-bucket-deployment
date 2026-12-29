@@ -8,6 +8,8 @@ import { mergeBenchmarkShards } from "../../benchmarks/src/merge-shards";
 import type { BenchmarkSourceMetadata } from "../../benchmarks/src/metadata";
 import type { BenchmarkRunRecord, BenchmarkSampleRecord } from "../../benchmarks/src/model";
 import { createBenchmarkPlan } from "../../benchmarks/src/plan";
+import { renderBenchmarkCiSummary } from "../../benchmarks/src/render/ci-summary";
+import { renderBenchmarkReport } from "../../benchmarks/src/render/comparison-report";
 import { openResumeSession } from "../../benchmarks/src/resume";
 import { canonicalRecord, canonicalRuns } from "../support/benchmark-records";
 
@@ -87,11 +89,51 @@ describe("benchmark repetition shard merge", () => {
       }),
     ).toThrow("missing planned sample/phase");
   });
+
+  test("merges and renders the committed multipart-large config cleanly", () => {
+    const fixture = createShards(5, false, "benchmarks/configs/multipart-large-2048-64.json");
+    const outputFile = join(fixture.root, "merged", "results.jsonl");
+    const scratchRoot = join(fixture.root, "merged", "scratch");
+
+    expect(
+      mergeBenchmarkShards({
+        configFile: fixture.configFile,
+        inputDirectory: fixture.shardsDirectory,
+        outputFile,
+        runId: fixture.runId,
+        scratchRoot,
+      }),
+    ).toEqual({ repetitions: 5, runs: 2, samples: 30 });
+
+    const summary = renderBenchmarkCiSummary({
+      configFile: fixture.configFile,
+      inputFile: outputFile,
+      outputFile: join(fixture.root, "summary.md"),
+      runId: fixture.runId,
+      scratchRoot,
+      preview: false,
+    });
+    expect(summary).toContain("| `multipart-large` |");
+    expect(summary).toContain("| `cold-create` |");
+    expect(summary).toContain("| `unchanged-update` |");
+    expect(summary).toContain("| `changed-update` |");
+
+    const report = renderBenchmarkReport({
+      configFile: fixture.configFile,
+      inputFile: outputFile,
+      outputFile: join(fixture.root, "report.md"),
+      runId: fixture.runId,
+      scratchRoot,
+      preview: false,
+    });
+    expect(report).toContain("multipart-large");
+  });
 });
 
 function createShards(
   count: number,
   incompleteFinalShard = false,
+  existingConfigFile?: string,
 ): {
   readonly configFile: string;
   readonly root: string;
@@ -102,18 +144,20 @@ function createShards(
   temporaryDirectories.push(root);
   const shardsDirectory = join(root, "shards");
   mkdirSync(shardsDirectory, { recursive: true });
-  const configFile = join(root, "config.json");
-  writeFileSync(
-    configFile,
-    `${JSON.stringify({
-      repetitions: 5,
-      repetitionParallelism: 5,
-      concurrency: 1,
-      assetProfiles: ["tiny-many"],
-      implementations: ["shin", "aws"],
-      lambdaConfigs: [{ memoryMb: 1024, parallel: 32 }],
-    })}\n`,
-  );
+  const configFile = existingConfigFile ?? join(root, "config.json");
+  if (existingConfigFile === undefined) {
+    writeFileSync(
+      configFile,
+      `${JSON.stringify({
+        repetitions: 5,
+        repetitionParallelism: 5,
+        concurrency: 1,
+        assetProfiles: ["tiny-many"],
+        implementations: ["shin", "aws"],
+        lambdaConfigs: [{ memoryMb: 1024, parallel: 32 }],
+      })}\n`,
+    );
+  }
   const runId = randomUUID();
   const metadata = sourceMetadata();
 
