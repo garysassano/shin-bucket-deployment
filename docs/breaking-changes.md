@@ -4,6 +4,8 @@ This file holds authored release notes for `ShinBucketDeployment` changes that b
 
 ## Unreleased
 
+## 0.19.0
+
 ### GitHub release downloads
 
 The npm tarball is now the only GitHub release asset. Scripts that downloaded the separate `.sha256` file should use the release asset’s `digest` field or verify the tarball with `gh attestation verify <file> --repo garysassano/shin-bucket-deployment`. This change has no effect on deployed resources.
