@@ -10,7 +10,7 @@ Provider-summary schema-5 result rows, their generated reports, and their chart 
 
 The repository enables `@aws-cdk/aws-s3-deployment:modernResource`. With the pinned CDK, the upstream provider now runs on Node.js 24 and arm64 without the AWS CLI layer. The published comparisons below and the README charts measured the earlier Python handler. A comparison against the new handler needs a fresh paired run.
 
-Performance acceptance for the updated provider toolchain remains pending comparable Shin and upstream AWS measurements. Local synthesis verifies the comparison configuration only.
+Performance acceptance for the unreleased provider build and multipart recovery changes remains pending comparable Shin and upstream AWS measurements. Local synthesis verifies the comparison configuration only.
 
 ## 0.17.0 provider performance decision
 

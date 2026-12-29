@@ -6,9 +6,9 @@ This file holds authored release notes for `ShinBucketDeployment` changes that b
 
 ### Provider build toolchain and dependencies updated
 
-Provider archives now build with Rust 1.101.0 and Zig 0.17.1 and include updated dependencies. Their bytes and toolchain provenance change. On upgrade, stack-shared handlers and custom resources advance through the existing ownership-safe replacement path. Deployment-scoped handlers update their code in place. The custom-resource wire contract is unchanged.
+Provider archives now build with Rust 1.101.0 and Zig 0.17.1 and include updated dependencies and multipart recovery changes. Their bytes and toolchain provenance change. On upgrade, stack-shared handlers and custom resources advance through the existing ownership-safe replacement path. Deployment-scoped handlers update their code in place. The custom-resource wire contract is unchanged.
 
-A successful metadata check for a cataloged multipart object now increments `skippedObjects` once. The previous count included the same object twice.
+Multipart creation and completion now use the configured destination retry limit independently of each part. The summary includes these requests in `putObject.wireAttempts` and counts a cataloged multipart skip once. Cleanup of incomplete uploads is best effort. A lifecycle rule can remove remaining parts if S3 never returns an upload ID or the invocation runs out of time.
 
 ### Object asset hash salts are hashed by content
 
